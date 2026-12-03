@@ -76,17 +76,22 @@ W4A16_TOKEN_TILES = (8, 16, 32, 64, 128, 256)
 #: The token tiles the op's dispatcher picks from (B200, Kimi-K3 shapes: 256 tokens hold a single accumulator stage beside
 #: the decoded A stages in TMEM, so its epilogue does not overlap the next tile's MMA; 128 is faster at every load measured).
 W4A16_DEFAULT_TILES = (8, 16, 32, 64, 128)
-#: Mean rows per expert above which the dispatcher takes the 128-token tile (B200, Kimi-K3 shapes, SiTU: 64 tokens faster
-#: at 147 rows per expert, 128 at 585).
-WIDE_TILE_ROWS = 256
+#: The 128-token tile's throughput per row of tile capacity relative to the 64-token tile's (B200, Kimi-K3 shapes, SiTU,
+#: 56 and 112 local experts: one decode per weight tile for twice the tokens).
+WIDE_TILE_SPEEDUP = 1.25
 
 
 def default_token_tile(rows: int) -> int:
     """The dispatcher's token tile for ``rows`` mean routed rows per expert (a placement): the narrowest of 8 / 16 / 32 /
-    64 holding them, 64 up to ``WIDE_TILE_ROWS`` rows (an expert's rows in a few tiles), 128 above."""
-    if rows > WIDE_TILE_ROWS:
-        return 128
-    return next(t for t in (8, 16, 32, 64) if t >= rows or t == 64)
+    64 holding them; above 64 rows, 64 or 128 by the padded rows of an expert's tiles over the tile's relative throughput
+    (``WIDE_TILE_SPEEDUP``)."""
+    if rows <= 64:
+        return next(t for t in (8, 16, 32, 64) if t >= rows)
+    cost = {
+        64: -(-rows // 64) * 64,
+        128: -(-rows // 128) * 128 / WIDE_TILE_SPEEDUP,
+    }
+    return 128 if cost[128] <= cost[64] else 64
 
 
 #: Token columns per epilogue subtile of a wide tile: each of the four epilogue warpgroups takes ``tile / 4`` columns in
