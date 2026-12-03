@@ -3,16 +3,13 @@
 """The W4A16 MoE classes ``moe.w4a16.<act>``: MXFP4 expert weights (e2m1 codes, two per byte, the low nibble the even
 element; one UE8M0 byte per 32 elements of a row) against bf16 activations, defined as the bf16 classes on the exactly
 decoded weights (:mod:`.spec_w4a16`). The op is the bf16 op (:func:`.api.fused_moe`: routing, plan, gather, two grouped
-GEMMs, slot-order combine) with the expert weights kept at 4.25 bits per element and decoded where the GEMM reads them:
-
-* a swapped record (the decode records: 128 weight rows x 8 / 16 / 32 tokens) runs the W4A16 swapped body
-  (:mod:`.blocks.swap_w4a16`): the packed weight tile streams through the TMA and transform warpgroups decode it into the
-  tensor memory, where the ``mma16`` fold reads its A operand (the bf16 swapped body's instructions, A from TMEM);
-* a grouped record (prefill) decodes the experts that have rows into a bf16 scratch first (:func:`decode_experts`: a
-  graph-safe pass that reads the expert counts on the device) and runs the bf16 grouped body on it.
-
-Both are placements of the class: the output equals the bf16 op on :meth:`MoEWeightsW4A16.dequantize`'s weights bit for
-bit, at every record (the tests compare them).
+GEMMs, slot-order combine) with the expert weights kept at 4-bit and decoded where the GEMM reads them: both GEMMs run the
+W4A16 swapped body (:mod:`.blocks.swap_w4a16`) at every token count -- the packed weight tile streams through the TMA and
+transform warpgroups decode it into the tensor memory, where the ``mma16`` fold reads its A operand (the bf16 swapped
+body's instructions, A from TMEM); the token tile (8 .. 256, :func:`.blocks.swap_w4a16.is_w4a16_record`) grows with the
+rows per expert, so prefill decodes in the kernel too (no bf16 copy of the experts). A record is a placement of the class:
+the output equals the bf16 op on :meth:`MoEWeightsW4A16.dequantize`'s weights bit for bit at every record (the tests
+compare them).
 """
 
 from __future__ import annotations
@@ -27,10 +24,8 @@ from . import spec as S
 from .api import (
     MoEWeights,
     _check_fused_inputs,
-    _part,
     combine_rows,
     gather_rows,
-    grouped_gemm,
     interleave_fc1,
     launch_grid,
     permute_plan,
@@ -44,7 +39,6 @@ __all__ = [
     "CLASS",
     "MoEWeightsW4A16",
     "decode_mxfp4",
-    "decode_experts",
     "fused_moe_w4a16",
     "grouped_gemm_w4a16",
     "w4a16_record",
@@ -109,99 +103,6 @@ def decode_mxfp4(w4: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
         scale = _scale_bits(s2[r0 : r0 + step]).repeat_interleave(MX_BLOCK, dim=-1)
         out[r0 : r0 + step] = vals * scale  # an exact product, rounded to itself
     return out.reshape(*w4.shape[:-1], K)
-
-
-# ----------------------------------------------------------------------------- the staged decode (grouped records)
-
-try:  # the staged decode of the grouped records is a Triton pass in the prototype
-    import triton
-    import triton.language as tl
-except ImportError:  # pragma: no cover
-    triton = None
-
-if triton is not None:
-
-    @triton.jit
-    def _e2m1(c):
-        """e2m1 code (low 4 bits) -> fp32, exact."""
-        mag = c & 7
-        ex = mag >> 1
-        man = (mag & 1).to(tl.float32)
-        v = tl.where(
-            ex == 0,
-            man * 0.5,
-            tl.where(
-                ex == 1, 1.0 + 0.5 * man, tl.where(ex == 2, 2.0 + man, 4.0 + 2.0 * man)
-            ),
-        )
-        # the sign by its bit (a negation can fold to 0 - v and lose the -0 code 0x8)
-        return (v.to(tl.int32, bitcast=True) | ((c & 8) << 28)).to(
-            tl.float32, bitcast=True
-        )
-
-    @triton.jit
-    def _decode_experts_kernel(
-        w4_ptr,
-        sf_ptr,
-        out_ptr,
-        counts_ptr,
-        N,
-        KB,
-        KS,
-        BR: tl.constexpr,
-        BKB: tl.constexpr,
-    ):
-        e = tl.program_id(1)
-        if (
-            tl.load(counts_ptr + e) > 0
-        ):  # an expert without rows is never read by the GEMM: not decoded
-            r = tl.program_id(0) * BR + tl.arange(0, BR)
-            rm = r < N
-            row = (e * N + r[:, None]).to(tl.int64)
-            for kb0 in range(0, KB, BKB):
-                cb = kb0 + tl.arange(0, BKB)
-                m = rm[:, None] & (cb[None, :] < KB)
-                b = tl.load(w4_ptr + row * KB + cb[None, :], mask=m, other=0).to(
-                    tl.int32
-                )
-                s = tl.load(
-                    sf_ptr + row * KS + (cb[None, :] // 16), mask=m, other=127
-                ).to(tl.int32)
-                # 2^(s - 127) in fp32 (exact; s = 0 the subnormal 2^-127, s = 255 NaN)
-                sc = tl.where(
-                    s == 255,
-                    float("nan"),
-                    tl.where(
-                        s == 0,
-                        5.877471754111438e-39,
-                        (s << 23).to(tl.float32, bitcast=True),
-                    ),
-                )
-                lo = (_e2m1(b & 15) * sc).to(tl.bfloat16)
-                hi = (_e2m1(b >> 4) * sc).to(tl.bfloat16)
-                v = tl.reshape(tl.join(lo, hi), (BR, 2 * BKB))
-                cc = 2 * kb0 + tl.arange(0, 2 * BKB)
-                mo = rm[:, None] & (cc[None, :] < 2 * KB)
-                tl.store(out_ptr + row * (2 * KB) + cc[None, :], v, mask=mo)
-
-
-def decode_experts(
-    w4: torch.Tensor,
-    sf: torch.Tensor,
-    counts: torch.Tensor,
-    out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """The decode of every expert with rows (``counts[e] > 0``, read on the device: no host synchronisation) into ``out [E,
-    N, K]`` bf16; the other experts' slices are left as they are (no GEMM reads them). The same values as
-    :func:`decode_mxfp4` (the fp32 product of two exact values, rounded to bf16 exactly)."""
-    E, N, KB = w4.shape
-    if out is None:
-        out = torch.empty(E, N, 2 * KB, dtype=torch.bfloat16, device=w4.device)
-    BR, BKB = 16, 64
-    _decode_experts_kernel[(triton.cdiv(N, BR), E)](
-        w4, sf, out, counts, N, KB, sf.shape[-1], BR=BR, BKB=BKB, num_warps=4
-    )
-    return out
 
 
 def scales_ktile_major(sf: torch.Tensor) -> torch.Tensor:
@@ -401,28 +302,29 @@ class MoEWeightsW4A16:
 # ----------------------------------------------------------------------------- the op
 
 
-#: Mean routed rows per expert up to which the op runs the decoding swapped body by default (B200, Kimi-K3 expert shape: the
-#: swapped body wins over the staged decode + grouped body up to about this load; a placement either way).
-SWAPPED_ROWS_PER_EXPERT = 256
-
-
 def _swapped_default(T: int, k: int, E: int) -> Knobs:
-    """The swapped record of the default: the widest token tile that the mean rows per expert fill (8 / 16 / 32)."""
-    from .blocks.swap import swap_knobs
+    """The op's default record (both GEMMs): the W4A16 swapped record at the token tile :func:`.blocks.swap_w4a16.
+    default_token_tile` picks for the mean routed rows per expert."""
+    from .blocks.swap_w4a16 import default_token_tile, w4a16_knobs
 
-    rows = -(-T * k // E)
-    tn = 8 if rows <= 8 else (16 if rows <= 16 else 32)
-    return swap_knobs(tn, weight_tile=128)
+    return w4a16_knobs(default_token_tile(-(-T * k // E)))
 
 
 def w4a16_record(config: Knobs) -> Knobs:
-    """The record the W4A16 op runs for a bf16 record: a swapped record keeps its token tile and raster at the 128-row weight
-    tile (the decoding swapped body's tile; a placement), a grouped record is kept (the staged decode)."""
-    from .blocks.swap import swap_knobs
+    """The W4A16 record the op runs for a given record (a placement): a W4A16 record as given; a bf16 swapped record keeps
+    its token tile and raster at the 128-row weight tile; a bf16 grouped record (tokens on the M side) takes the widest
+    default token tile within its M tile."""
+    from .blocks.swap_w4a16 import W4A16_DEFAULT_TILES, is_w4a16_record, w4a16_knobs
 
-    if config.swap_ab and config.tile_m != 128:
-        return swap_knobs(config.tile_n, raster=config.raster_along, weight_tile=128)
-    return config
+    if is_w4a16_record(config):
+        return config
+    if config.swap_ab:
+        return w4a16_knobs(config.tile_n, raster=config.raster_along)
+    tn = max(
+        [t for t in W4A16_DEFAULT_TILES if t <= config.tile_m]
+        or [W4A16_DEFAULT_TILES[0]]
+    )
+    return w4a16_knobs(tn, raster=config.raster_along)
 
 
 def grouped_gemm_w4a16(
@@ -436,12 +338,10 @@ def grouped_gemm_w4a16(
     out: Optional[torch.Tensor] = None,
     Tk: Optional[int] = None,
     grid: Optional[int] = None,
-    scratch: Optional[torch.Tensor] = None,
     sft: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """:func:`.api.grouped_gemm` with the weights ``w4 [E, N, K / 2]`` / ``sf [E, N, K / 32]`` (uint8) decoded: a swapped
-    record with the 128-row weight tile decodes in the kernel; any other record decodes the experts with rows into
-    ``scratch`` (``[E, N, K]`` bf16, allocated when not given) and runs the bf16 body. The bits of ``grouped_gemm(a,
+    """:func:`.api.grouped_gemm` with the weights ``w4 [E, N, K / 2]`` / ``sf [E, N, K / 32]`` (uint8) decoded in the kernel:
+    the W4A16 swapped body at ``w4a16_record(config)`` (any record: a placement). The bits of ``grouped_gemm(a,
     decode_mxfp4(w4, sf), ...)`` at every record. ``sft``: the scales k-tile-major (:func:`scales_ktile_major`), made
     here when not given."""
     from .api import _DTYPE_OF, _OUT, _check_grouped_chain, _grouped_out
@@ -456,9 +356,7 @@ def grouped_gemm_w4a16(
     if K % K_ALIGN:
         raise ValueError(f"grouped_gemm_w4a16: K = {K} must be a multiple of {K_ALIGN}")
     Tk = Tk if Tk is not None else (out.shape[0] if out is not None else a.shape[0])
-    if not (config.swap_ab and config.tile_m == 128):
-        wb = decode_experts(w4, sf, counts, scratch)
-        return grouped_gemm(a, wb, counts, config, chain, out_dtype, out, Tk, grid)
+    config = w4a16_record(config)
     if isinstance(chain, str):
         chain = GroupedChain.legacy(chain, _OUT[out_dtype])
     n_out = _check_grouped_chain("grouped_gemm_w4a16", N, chain)
@@ -492,11 +390,9 @@ def fused_moe_w4a16(
     w_round: bool = False,
 ):
     """The W4A16 MoE FFN for pre-routed tokens: :func:`.api.fused_moe` on ``w.dequantize()`` bit for bit, with the weights
-    read at 4.25 bits per element. ``config1`` / ``config2``: the GEMMs' records (the bf16 dispatcher's picks by default;
-    a swapped record runs at the 128-row weight tile, a placement); ``finalize=False`` skips the combine (the unfinalized
-    form of :func:`.api.fused_moe`)."""
-    from .schedule import default_configs
-
+    read at 4.25 bits per element. ``config1`` / ``config2``: the GEMMs' records (by default :func:`_swapped_default`; a given
+    record runs as :func:`w4a16_record`; placements all); ``finalize=False`` skips the combine (the unfinalized form of
+    :func:`.api.fused_moe`)."""
     if not isinstance(w, MoEWeightsW4A16):
         raise TypeError(
             "fused_moe_w4a16 takes MoEWeightsW4A16 (MoEWeightsW4A16.prepare / from_quantized)"
@@ -514,13 +410,10 @@ def fused_moe_w4a16(
     )
     E, I = w.num_experts, w.intermediate_size
     if config1 is None or config2 is None:
-        if T * k <= SWAPPED_ROWS_PER_EXPERT * E:
-            # the decoding swapped body reads 4.25-bit weights where the bf16 dispatcher's grouped records would decode
-            # every active expert to a bf16 scratch first: it takes the token counts up to its measured crossover
-            c1 = c2 = w4a16_record(_swapped_default(T, k, E))
-        else:
-            c1, c2 = default_configs(T, k, H, I, E, *_part(x.device), gated=w.gated)
-        config1, config2 = config1 or c1, config2 or c2
+        # the decoding swapped body at every token count: the token tile grows with the rows per expert, the weights stay
+        # 4-bit (decoded in the kernel)
+        c = _swapped_default(T, k, E)
+        config1, config2 = config1 or c, config2 or c
     config1, config2 = w4a16_record(config1), w4a16_record(config2)
     counts, dest, src = plan if plan is not None else permute_plan(experts, E)
     Tk = T * k

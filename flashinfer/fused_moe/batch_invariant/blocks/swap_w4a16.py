@@ -47,7 +47,6 @@ from .epilogue import BAR_EPI_JOIN, GroupedEpilogueBlock
 from .scheduler import MAX_E, GroupScheduler, build_group_tables
 from .swap import (
     SwappedGroupedGemm,
-    is_swapped_record,
     plan_knobs_of,
     swapped_epilogue_loop,
 )
@@ -70,9 +69,61 @@ W4A16_K_ALIGN = 128
 #: the shared memory.
 W4A16_T_STAGES = TRANSFORM_GROUPS + 1
 W4A16_RAW_STAGES_MAX = 16
+#: The token tiles: the bf16 swapped records' narrow tiles and wide ones up to the instruction's N of 256. The decoded weight
+#: tile sits in TMEM whatever the token tile, so a prefill expert's rows take one or a few token tiles, each decoding the
+#: weights once in the kernel (no bf16 scratch). Every tile folds the same ``mma16`` K steps from +0: a placement.
+W4A16_TOKEN_TILES = (8, 16, 32, 64, 128, 256)
+#: The token tiles the op's dispatcher picks from (B200, Kimi-K3 shapes: 256 tokens hold a single accumulator stage beside
+#: the decoded A stages in TMEM, so its epilogue does not overlap the next tile's MMA; 128 is faster at every load measured).
+W4A16_DEFAULT_TILES = (8, 16, 32, 64, 128)
+#: Mean rows per expert above which the dispatcher takes the 128-token tile (B200, Kimi-K3 shapes, SiTU: 64 tokens faster
+#: at 147 rows per expert, 128 at 585).
+WIDE_TILE_ROWS = 256
+
+
+def default_token_tile(rows: int) -> int:
+    """The dispatcher's token tile for ``rows`` mean routed rows per expert (a placement): the narrowest of 8 / 16 / 32 /
+    64 holding them, 64 up to ``WIDE_TILE_ROWS`` rows (an expert's rows in a few tiles), 128 above."""
+    if rows > WIDE_TILE_ROWS:
+        return 128
+    return next(t for t in (8, 16, 32, 64) if t >= rows or t == 64)
+
+
+#: Token columns per epilogue subtile of a wide tile: each of the four epilogue warpgroups takes ``tile / 4`` columns in
+#: subtiles of at most this many (the TMEM load's registers per thread).
+W4A16_EPI_COLS = 32
+TMEM_COLS = 512
+#: The epilogue's gated chains on every lane (the up / gate lane pair splits the columns, ``swapped_epilogue_loop``'s
+#: ``split_pairs``) with this many columns per liveness branch: the SiTU GEMM1 at 4096 tokens 7.7 -> 3.9 ms (B200).
+W4A16_EPI_ILP = 8
 SMEM_CAPACITY = (
     232448  # sm_100 / sm_103 / sm_107: 227 KB of dynamic shared memory per CTA
 )
+
+
+def w4a16_knobs(token_tile: int, raster: str = "m") -> Knobs:
+    """The W4A16 swapped record: 128 weight rows (one per transform thread) x ``token_tile`` tokens, 1-CTA, no cluster."""
+    assert token_tile in W4A16_TOKEN_TILES, token_tile
+    return Knobs(
+        (W4A16_WEIGHT_TILE, token_tile), (1, 1), False, True, raster, 1, swap_ab=True
+    )
+
+
+def is_w4a16_record(knobs: Knobs) -> bool:
+    """A record the W4A16 swapped body takes: the bf16 swapped record's form at the 128-row weight tile and one of
+    ``W4A16_TOKEN_TILES``."""
+    return (
+        knobs.swap_ab
+        and knobs.tile_m == W4A16_WEIGHT_TILE
+        and knobs.tile_n in W4A16_TOKEN_TILES
+        and knobs.cluster_shape_mn == (1, 1)
+        and not knobs.use_2cta_instrs
+        and knobs.swizzle_size == 1
+        and knobs.cluster_k == 1
+        and not knobs.cta_chunks
+        and not knobs.gather_a
+        and knobs.use_tma_store
+    )
 
 
 @dsl_user_op
@@ -432,6 +483,15 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
         )
         self.transform_warp0 = self.tma_warp + 1
         self.threads = 32 * (self.transform_warp0 + TRANSFORM_WARPS)
+        # the epilogue's split of the token tile: epi_wgs warpgroups x epi_subs subtiles of epi_cols columns
+        self.epi_cols = self.token_tile // self.epi_wgs
+        self.epi_subs = 1
+        if self.epi_cols > W4A16_EPI_COLS:
+            self.epi_subs = self.epi_cols // W4A16_EPI_COLS
+            self.epi_cols = W4A16_EPI_COLS
+
+    def takes_record(self, knobs: Knobs) -> bool:
+        return is_w4a16_record(knobs)
 
     @cute.jit
     def __call__(
@@ -461,6 +521,12 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
         st = ops.plan(
             plan_knobs_of(self.knobs), w_view, rows, ops.table_bytes, "swapped"
         )
+        # the accumulator stages that fit beside the decoded A stages in the 512 TMEM columns (a wide token tile: fewer)
+        st.num_acc_stage = min(
+            st.num_acc_stage,
+            (TMEM_COLS - W4A16_T_STAGES * tile_k_guess // 2) // self.token_tile,
+        )
+        assert st.num_acc_stage >= 1, (self.knobs, "TMEM columns")
         self.st = st
         self.block = ops.mainloop("swapped")
         self.lowering = self.block.lowering()
@@ -825,11 +891,20 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
                 mOut,
                 Tk,
                 N,
-                (wt, tn // self.epi_wgs)
+                (wt, self.epi_cols)
                 if cutlass.const_expr(self.epi_wgs > 1)
                 else epi_tile,
                 acc_pipeline,
-                subtile=tidx // 128 if cutlass.const_expr(self.epi_wgs > 1) else None,
+                # warpgroup w takes the subtiles w, w + epi_wgs, ... (one subtile below the wide tiles)
+                subtile=(
+                    [tidx // 128 + self.epi_wgs * i for i in range(self.epi_subs)]
+                    if cutlass.const_expr(self.epi_subs > 1)
+                    else tidx // 128
+                )
+                if cutlass.const_expr(self.epi_wgs > 1)
+                else None,
+                split_pairs=True,
+                ilp=W4A16_EPI_ILP,
             )
             tmem.relinquish_alloc_permit()
             epi_join.arrive_and_wait()
@@ -896,12 +971,12 @@ def compile_swapped_w4a16_fn(
 
 @functools.cache
 def get_compiled_swapped_w4a16(cfg: Knobs, chain) -> Any:
-    """``kernel(rows3, w4, sft, out2, counts, grid)``: the W4A16 swapped body for a swapped record with the 128-row weight tile
-    (module ``batch_invariant_moe``)."""
+    """``kernel(rows3, w4, sft, out2, counts, grid)``: the W4A16 swapped body for a W4A16 record (:func:`is_w4a16_record`;
+    module ``batch_invariant_moe``)."""
     from .compile import MODULE, as_chain
 
     chain = as_chain(chain, "bf16")
-    assert is_swapped_record(cfg, "bf16") and cfg.tile_m == W4A16_WEIGHT_TILE, cfg
+    assert is_w4a16_record(cfg), cfg
     return jit.build_and_load(
         MODULE, w4a16_kernel_name(cfg, chain), compile_swapped_w4a16_fn(cfg, chain)
     )

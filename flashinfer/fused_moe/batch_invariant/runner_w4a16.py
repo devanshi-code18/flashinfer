@@ -6,8 +6,9 @@ SM103 / SM107.
 
 The class is the bf16 class on the decoded weights (:mod:`.spec_w4a16`), so the runner is the bf16 runner
 (:class:`.runner.BatchInvariantMoeRunner`: bf16 activations, every routing input mode, every typed activation, the
-expert-parallel shard as dropped slots, the unfinalized triple, the ranked bf16 records as tactics) with the MXFP4 weight
-view and the W4A16 op: its bits are the bf16 backend's on ``MoEWeightsW4A16.dequantize()`` for every tactic.
+expert-parallel shard as dropped slots, the unfinalized triple) with the MXFP4 weight view and the W4A16 op; its tactics
+are the W4A16 swapped records (the token tile by the rows per expert first, :func:`.api_w4a16._swapped_default`). Its bits
+are the bf16 backend's on ``MoEWeightsW4A16.dequantize()`` for every tactic.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
     supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.BF16),)
 
     CLASS = CLASS
-    TACTIC_TAG = "moe.w4a16-v1"
+    TACTIC_TAG = "moe.w4a16-v2"  # v2: the W4A16 swapped records at every token count (the wide token tiles)
     N_WEIGHT_TENSORS = 6
 
     def _weights_from_view(self, view):
@@ -44,6 +45,24 @@ class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
 
         w1i, s1, w2, s2, s1t, s2t = tensors
         return MoEWeightsW4A16(w1i, s1, w2, s2, a.gated, a.act, a.params, s1t, s2t)
+
+    def _ranked(self, T: int):
+        """The W4A16 swapped records of both GEMMs: the default token tile for the rows per expert (of the global routing),
+        then its neighbours (any record gives the same bits)."""
+        from .blocks.swap_w4a16 import (
+            W4A16_DEFAULT_TILES,
+            default_token_tile,
+            w4a16_knobs,
+        )
+        from .schedule import rows_per_expert
+
+        cfg = self.config
+        tiles = W4A16_DEFAULT_TILES
+        rows = rows_per_expert(T, cfg.routing.top_k, cfg.routing.num_experts)
+        first = tiles.index(default_token_tile(rows))
+        order = sorted(range(len(tiles)), key=lambda i: abs(i - first))[:3]
+        recs = [w4a16_knobs(tiles[i]) for i in order]
+        return recs, recs
 
     def _launch(self, x, ids, wts, w, out, c1, c2, plan, inputs):
         from .api_w4a16 import fused_moe_w4a16

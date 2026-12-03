@@ -57,40 +57,32 @@ def _routing(T, k, E, g, hot=None):
 def test_decode_is_exact_for_every_code_and_scale():
     """``deq(c, s) = e2m1(c) * 2^(s - 127)`` in bf16 is the float64 value rounded once, for all 16 codes x the 255 non-NaN
     scales: exact for ``s <= 252`` (signed zeros included: the code 0x8 is -0), the largest codes at ``s`` 253 / 254 round to
-    +-inf; the device decode pass gives the same bytes."""
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
-        decode_experts,
-        decode_mxfp4,
-    )
+    +-inf. (The kernel's decode: ``test_in_kernel_decode_takes_the_whole_scale_range``.)"""
+    from flashinfer.fused_moe.batch_invariant.api_w4a16 import decode_mxfp4
 
-    e2m1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-    s = torch.arange(0, 255, dtype=torch.uint8)  # 0x00 .. 0xFE
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float64)
     codes = torch.arange(256, dtype=torch.uint8)  # every byte: both nibbles
-    w4 = (
-        codes.repeat(255, 1).view(255, 1, 256)[:, :, :128].contiguous()
-    )  # [255, 1, 128] -> K = 256
-    w4 = torch.cat(
-        [w4, codes.repeat(255, 1).view(255, 1, 256)[:, :, 128:]], dim=1
-    )  # [255, 2, 128]
+    w4 = codes.repeat(255, 1).view(255, 2, 128).contiguous()  # [255, 2, 128] -> K = 256
+    s = torch.arange(0, 255, dtype=torch.uint8)  # 0x00 .. 0xFE
     sf = s.view(255, 1, 1).expand(255, 2, 8).contiguous()
     got = decode_mxfp4(w4.cuda(), sf.cuda()).cpu()
-    for si in (0, 1, 2, 100, 127, 200, 253, 254):
-        for row in range(2):
-            for kk in range(256):
-                byte = int(w4[si, row, kk // 2])
-                c = (byte & 0xF) if kk % 2 == 0 else (byte >> 4)
-                v = (-1.0 if c & 8 else 1.0) * e2m1[c & 7] * 2.0 ** (si - 127)
-                ref = torch.tensor(v, dtype=torch.float64).to(torch.bfloat16)
-                if si <= 252:
-                    assert float(ref) == v  # representable: the decode is exact
-                # 253 / 254: the codes whose product reaches 2^128 round to +-inf, as one mul.rn does
-                assert (
-                    bits(got[si, row, kk : kk + 1]).item() == bits(ref.view(1)).item()
-                ), (si, row, kk)
-    dev = decode_experts(
-        w4.cuda(), sf.cuda(), torch.ones(255, dtype=torch.int32, device="cuda")
-    ).cpu()
-    assert torch.equal(bits(dev), bits(got))
+    nib = torch.stack([w4 & 0xF, w4 >> 4], dim=-1).reshape(255, 2, 256).long()
+    sign = torch.where(nib & 8 != 0, -1.0, 1.0).to(torch.float64)
+    v = (
+        sign
+        * e2m1[nib & 7]
+        * torch.pow(
+            torch.tensor(2.0, dtype=torch.float64), s.double().view(255, 1, 1) - 127
+        )
+    )
+    ref = v.to(torch.bfloat16)
+    exact = s <= 252
+    assert torch.equal(
+        ref[exact].double(), v[exact]
+    )  # representable: the decode is exact
+    # 253 / 254: the codes whose product reaches 2^128 round to +-inf, as one mul.rn does
+    assert ref[~exact].isinf().any()
+    assert torch.equal(bits(got), bits(ref))
 
 
 def test_from_quantized_takes_the_checkpoint_bytes_as_given():
@@ -148,15 +140,19 @@ def test_prepare_is_the_mxfp4_quant_class_then_from_quantized():
 
 
 def test_grouped_gemm_decodes_to_the_bf16_bits_at_every_record():
-    """The decoding swapped body at every token tile and the staged decode on dense records give the bf16 grouped GEMM's
-    bits on the decoded weights: fp32 / bf16 outputs, the gated and the ungated chain, groups of 0 .. 70 rows, empty experts,
-    K in {128, 384, 512}, the dense buffer with the token tile's pad rows."""
+    """The decoding swapped body at every token tile (8 .. 256), and at the W4A16 records the bf16 grouped records map to,
+    gives the bf16 grouped GEMM's bits on the decoded weights: fp32 / bf16 outputs, the gated and the ungated chain, groups of 0 .. 300 rows (one
+    to several token tiles), empty experts, K in {128, 384, 512}, the dense buffer with 32 pad rows (a wide tile's last
+    box reads the TMA's zero fill past it)."""
     from flashinfer.fused_moe.batch_invariant.api import grouped_gemm
     from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
         decode_mxfp4,
         grouped_gemm_w4a16,
     )
-    from flashinfer.fused_moe.batch_invariant.blocks.swap import swap_knobs
+    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import (
+        W4A16_TOKEN_TILES,
+        w4a16_knobs,
+    )
     from flashinfer.gemm.batch_invariant.generator import Knobs
 
     g = torch.Generator().manual_seed(3)
@@ -164,6 +160,7 @@ def test_grouped_gemm_decodes_to_the_bf16_bits_at_every_record():
     dense2 = Knobs((128, 128), (1, 1), False, True, "m", 1)
     for counts, N, K in [
         ([5, 0, 70, 1, 33, 64, 0, 3], 256, 512),
+        ([300, 0, 129, 256, 2], 384, 256),
         ([1] * 16, 384, 384),
         ([3, 7, 11, 13] * 8, 1024, 128),
         ([0] * 60 + [40] + [0] * 3, 128, 256),
@@ -184,7 +181,7 @@ def test_grouped_gemm_decodes_to_the_bf16_bits_at_every_record():
             ("relu2", torch.bfloat16),
         ):
             ref = grouped_gemm(a, wb, cnt, dense, ch, dt, Tk=Tk)
-            for cfg in [swap_knobs(tn, weight_tile=128) for tn in (8, 16, 32)] + [
+            for cfg in [w4a16_knobs(tn) for tn in W4A16_TOKEN_TILES] + [
                 dense,
                 dense2,
             ]:
@@ -209,7 +206,10 @@ def test_in_kernel_decode_takes_the_whole_scale_range():
         decode_mxfp4,
         grouped_gemm_w4a16,
     )
-    from flashinfer.fused_moe.batch_invariant.blocks.swap import swap_knobs
+    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import (
+        W4A16_TOKEN_TILES,
+        w4a16_knobs,
+    )
     from flashinfer.gemm.batch_invariant.generator import Knobs
 
     g = torch.Generator().manual_seed(11)
@@ -241,13 +241,13 @@ def test_in_kernel_decode_takes_the_whole_scale_range():
     )
     assert ref.isinf().any() and ref.isfinite().any()
     nan = ref.isnan()
-    for tn in (8, 16, 32):
+    for tn in W4A16_TOKEN_TILES:
         got = grouped_gemm_w4a16(
             a,
             w4,
             sf,
             cnt,
-            swap_knobs(tn, weight_tile=128),
+            w4a16_knobs(tn),
             "plain",
             torch.float32,
             Tk=Tk,
@@ -288,10 +288,11 @@ def test_op_is_the_bf16_class_on_the_decoded_weights(act, params, gated):
 
 
 def test_records_and_placements_keep_the_bits():
-    """Every record pair gives the same bits (swapped at 8 / 16 / 32 tokens with in-kernel decode, dense records with the
-    staged decode), as for the bf16 class."""
+    """Every record pair gives the same bits (the W4A16 swapped records at 8 .. 256 tokens, bf16 swapped and grouped records
+    mapped to them), as for the bf16 class."""
     from flashinfer.fused_moe.batch_invariant.api_w4a16 import fused_moe_w4a16
     from flashinfer.fused_moe.batch_invariant.blocks.swap import swap_knobs
+    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import w4a16_knobs
     from flashinfer.gemm.batch_invariant.generator import Knobs
 
     g = torch.Generator().manual_seed(5)
@@ -300,10 +301,14 @@ def test_records_and_placements_keep_the_bits():
     T = 40
     x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
     ids, sc = _routing(T, k, E, g)
-    recs = [swap_knobs(tn, weight_tile=128) for tn in (8, 16, 32)] + [
-        Knobs((128, 128), (1, 1), False, True, "m", 1),
-        Knobs((128, 64), (1, 1), False, True, "n", 1),
-    ]
+    recs = (
+        [swap_knobs(tn, weight_tile=128) for tn in (8, 16, 32)]
+        + [w4a16_knobs(tn) for tn in (64, 128, 256)]
+        + [
+            Knobs((128, 128), (1, 1), False, True, "m", 1),
+            Knobs((128, 64), (1, 1), False, True, "n", 1),
+        ]
+    )
     outs = [
         bits(fused_moe_w4a16(x, ids, sc, w, config1=c1, config2=c2))
         for c1, c2 in itertools.product(recs, recs)
@@ -315,8 +320,8 @@ def test_records_and_placements_keep_the_bits():
 def test_batch_permutation_and_subbatch_invariance_kimi_shape():
     """At the Kimi-K3 expert shape (H 3584, I 3072, top-16 of 112 local experts, SiTU 4 / 25) a token's bits do not depend on
     the batch: prefixes of 1 .. 4096 tokens, a permutation, sub-batches, a token alone, and a probe token with 2048 others on
-    its own experts (one hot group) or on unrelated experts; the batches span the swapped (decode) and the grouped (prefill)
-    records."""
+    its own experts (one hot group) or on unrelated experts; the batches span the default records' token tiles 8 .. 256
+    (decode to prefill), a hot group several 256-token tiles."""
     from flashinfer.fused_moe.batch_invariant.api_w4a16 import fused_moe_w4a16
 
     g = torch.Generator().manual_seed(6)
