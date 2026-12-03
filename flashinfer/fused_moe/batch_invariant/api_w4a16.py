@@ -119,31 +119,45 @@ def scales_ktile_major(sf: torch.Tensor) -> torch.Tensor:
     )
 
 
+def scales_row_major(st: torch.Tensor) -> torch.Tensor:
+    """The inverse of :func:`scales_ktile_major`: ``[E, K / 128, N]`` int32 -> ``sf [E, N, K / 32]`` uint8 (a copy, no
+    arithmetic)."""
+    E, KT, N = st.shape
+    return (
+        st.contiguous()
+        .view(torch.uint8)
+        .view(E, KT, N, 4)
+        .permute(0, 2, 1, 3)
+        .reshape(E, N, 4 * KT)
+    )
+
+
 # ----------------------------------------------------------------------------- weights
 
 
 @dataclass
 class MoEWeightsW4A16:
-    """The expert weights as the W4A16 kernels consume them: ``w1i [E, N1, H / 2]`` uint8 packed e2m1 and ``s1 [E, N1, H /
-    32]`` uint8 UE8M0, the rows interleaved as :func:`.api.interleave_fc1` interleaves the bf16 class's (gated; as given
-    ungated: ``N1 = I``), ``w2 [E, H, I / 2]`` and ``s2 [E, H, I / 32]``; the GEMM1 chain ``act`` with its ``params``."""
+    """The expert weights as the W4A16 kernels consume them: ``w1i [E, N1, H / 2]`` uint8 packed e2m1, the rows
+    interleaved as :func:`.api.interleave_fc1` interleaves the bf16 class's (gated; as given ungated: ``N1 = I``), and
+    their UE8M0 scales ``s1t [E, H / 128, N1]`` int32 k-tile-major (:func:`scales_ktile_major`: the kernel's layout, the
+    only copy held: 4.25 bits per weight); ``w2 [E, H, I / 2]`` and ``s2t [E, I / 128, H]``; the GEMM1 chain ``act`` with
+    its ``params``. ``s1`` / ``s2``: the row-major scale bytes ``[E, N, K / 32]`` uint8, rebuilt on demand."""
 
     w1i: torch.Tensor
-    s1: torch.Tensor
+    s1t: torch.Tensor
     w2: torch.Tensor
-    s2: torch.Tensor
+    s2t: torch.Tensor
     gated: bool = True
     act: str = "silu"
     params: Tuple[Optional[float], ...] = ()
-    #: the scales k-tile-major for the decoding swapped body (:func:`scales_ktile_major`), made once
-    s1t: Optional[torch.Tensor] = None
-    s2t: Optional[torch.Tensor] = None
 
-    def __post_init__(self):
-        if self.s1t is None:
-            self.s1t = scales_ktile_major(self.s1)
-        if self.s2t is None:
-            self.s2t = scales_ktile_major(self.s2)
+    @property
+    def s1(self) -> torch.Tensor:
+        return scales_row_major(self.s1t)
+
+    @property
+    def s2(self) -> torch.Tensor:
+        return scales_row_major(self.s2t)
 
     @staticmethod
     def from_quantized(
@@ -206,9 +220,9 @@ class MoEWeightsW4A16:
             w1, w1_scale = interleave_fc1(w1), interleave_fc1(w1_scale)
         return MoEWeightsW4A16(
             w1.contiguous(),
-            w1_scale.contiguous(),
+            scales_ktile_major(w1_scale.contiguous()),
             w2.contiguous(),
-            w2_scale.contiguous(),
+            scales_ktile_major(w2_scale.contiguous()),
             gated,
             act,
             key,
@@ -273,10 +287,8 @@ class MoEWeightsW4A16:
     def view(self) -> Dict[str, object]:
         return {
             "w1i": self.w1i,
-            "s1": self.s1,
-            "w2": self.w2,
-            "s2": self.s2,
             "s1t": self.s1t,
+            "w2": self.w2,
             "s2t": self.s2t,
             "gated": self.gated,
             "act": self.act,
@@ -288,14 +300,12 @@ class MoEWeightsW4A16:
         gated = bool(view.get("gated", True))
         return MoEWeightsW4A16(
             view["w1i"],  # type: ignore[arg-type]
-            view["s1"],  # type: ignore[arg-type]
+            view["s1t"],  # type: ignore[arg-type]
             view["w2"],  # type: ignore[arg-type]
-            view["s2"],  # type: ignore[arg-type]
+            view["s2t"],  # type: ignore[arg-type]
             gated,
             str(view.get("act", "silu" if gated else "relu2")),
             tuple(view.get("params", ())),  # type: ignore[arg-type]
-            view.get("s1t"),  # type: ignore[arg-type]
-            view.get("s2t"),  # type: ignore[arg-type]
         )
 
 
@@ -330,7 +340,7 @@ def w4a16_record(config: Knobs) -> Knobs:
 def grouped_gemm_w4a16(
     a: torch.Tensor,
     w4: torch.Tensor,
-    sf: torch.Tensor,
+    sf: Optional[torch.Tensor],
     counts: torch.Tensor,
     config: Knobs,
     chain: Union[str, GroupedChain] = "plain",
@@ -342,7 +352,8 @@ def grouped_gemm_w4a16(
 ) -> torch.Tensor:
     """:func:`.api.grouped_gemm` with the weights ``w4 [E, N, K / 2]`` / ``sf [E, N, K / 32]`` (uint8) decoded in the kernel:
     the W4A16 swapped body at ``w4a16_record(config)`` (any record: a placement). The bits of ``grouped_gemm(a,
-    decode_mxfp4(w4, sf), ...)`` at every record. ``sft``: the scales k-tile-major (:func:`scales_ktile_major`), made
+    decode_mxfp4(w4, sf), ...)`` at every record. ``sft``: the scales k-tile-major (:func:`scales_ktile_major`; ``sf`` may be
+    None then), made
     here when not given."""
     from .api import _DTYPE_OF, _OUT, _check_grouped_chain, _grouped_out
     from .blocks.swap_w4a16 import get_compiled_swapped_w4a16
@@ -421,10 +432,10 @@ def fused_moe_w4a16(
     a_buf = torch.empty(Tk + pad2, I, dtype=torch.bfloat16, device=x.device)
     x_buf, x_perm = gather_rows(x, src, k, Tk, pad1, "bf16")
     a = grouped_gemm_w4a16(
-        x_buf, w.w1i, w.s1, counts, config1, w.chain1, out=a_buf[:Tk], Tk=Tk, sft=w.s1t
+        x_buf, w.w1i, None, counts, config1, w.chain1, out=a_buf[:Tk], Tk=Tk, sft=w.s1t
     )
     y = grouped_gemm_w4a16(
-        a_buf, w.w2, w.s2, counts, config2, "plain", torch.bfloat16, Tk=Tk, sft=w.s2t
+        a_buf, w.w2, None, counts, config2, "plain", torch.bfloat16, Tk=Tk, sft=w.s2t
     )
     if finalize:
         combine_rows(y, dest, scales, out, k, w_round)

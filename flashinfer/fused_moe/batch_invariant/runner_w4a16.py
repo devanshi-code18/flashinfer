@@ -30,7 +30,7 @@ class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
 
     CLASS = CLASS
     TACTIC_TAG = "moe.w4a16-v2"  # v2: the W4A16 swapped records at every token count (the wide token tiles)
-    N_WEIGHT_TENSORS = 6
+    N_WEIGHT_TENSORS = 4
 
     def _weights_from_view(self, view):
         from .api_w4a16 import MoEWeightsW4A16
@@ -38,13 +38,13 @@ class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
         return MoEWeightsW4A16.from_view(view)
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
-        return [w.w1i, w.s1, w.w2, w.s2, w.s1t, w.s2t]
+        return [w.w1i, w.s1t, w.w2, w.s2t]
 
     def _weights_from_tensors(self, a, tensors: List[torch.Tensor]):
         from .api_w4a16 import MoEWeightsW4A16
 
-        w1i, s1, w2, s2, s1t, s2t = tensors
-        return MoEWeightsW4A16(w1i, s1, w2, s2, a.gated, a.act, a.params, s1t, s2t)
+        w1i, s1t, w2, s2t = tensors
+        return MoEWeightsW4A16(w1i, s1t, w2, s2t, a.gated, a.act, a.params)
 
     def _ranked(self, T: int):
         """The W4A16 swapped records of both GEMMs: the default token tile for the rows per expert (of the global routing),

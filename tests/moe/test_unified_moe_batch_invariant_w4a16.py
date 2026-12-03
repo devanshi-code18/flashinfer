@@ -137,13 +137,15 @@ def test_prepare_is_the_mxfp4_quant_class_then_from_quantized():
     )
     for a, b in ((w.w1i, v.w1i), (w.s1, v.s1), (w.w2, v.w2), (w.s2, v.s2)):
         assert torch.equal(a, b)
+    # one scale layout held (the kernel's), the row-major bytes rebuilt from it exactly
+    assert set(w.view()) >= {"w1i", "s1t", "w2", "s2t"} and "s1" not in w.view()
 
 
 def test_grouped_gemm_decodes_to_the_bf16_bits_at_every_record():
     """The decoding swapped body at every token tile (8 .. 256), and at the W4A16 records the bf16 grouped records map to,
-    gives the bf16 grouped GEMM's bits on the decoded weights: fp32 / bf16 outputs, the gated and the ungated chain, groups of 0 .. 300 rows (one
-    to several token tiles), empty experts, K in {128, 384, 512}, the dense buffer with 32 pad rows (a wide tile's last
-    box reads the TMA's zero fill past it)."""
+    gives the bf16 grouped GEMM's bits on the decoded weights: fp32 / bf16 outputs, the gated and the ungated chain, groups
+    of 0 .. 300 rows (one to several token tiles), empty experts, K in {128, 384, 512}, the dense buffer with 32 pad rows
+    (a wide tile's last box reads the TMA's zero fill past it)."""
     from flashinfer.fused_moe.batch_invariant.api import grouped_gemm
     from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
         decode_mxfp4,
@@ -561,5 +563,5 @@ def test_layer_backend_is_the_bf16_backend_on_the_decoded_weights():
     fc2 = (torch.randn(E, H, I, generator=g) * 0.05).to(torch.bfloat16).cuda()
     v = BatchInvariantW4A16Config.prepare_weights(fc1, fc2, activation=act)
     ref = MoEWeightsW4A16.prepare(fc1, fc2, act="situ", params=(4.0, 25.0, None)).view()
-    for key in ("w1i", "s1", "w2", "s2"):
+    for key in ("w1i", "s1t", "w2", "s2t"):
         assert torch.equal(v[key], ref[key]), key
