@@ -6,8 +6,8 @@ decoded weights (:mod:`.spec_w4a16`). The op is the bf16 op (:func:`.api.fused_m
 GEMMs, slot-order combine) with the expert weights kept at 4.25 bits per element and decoded where the GEMM reads them:
 
 * a swapped record (the decode records: 128 weight rows x 8 / 16 / 32 tokens) runs the W4A16 swapped body
-  (:mod:`.blocks.swap_w4a16`): the packed weight tile streams through the TMA and a transform warpgroup decodes it into the
-  bf16 operand stage of the unchanged ``mma16`` fold;
+  (:mod:`.blocks.swap_w4a16`): the packed weight tile streams through the TMA and transform warpgroups decode it into the
+  tensor memory, where the ``mma16`` fold reads its A operand (the bf16 swapped body's instructions, A from TMEM);
 * a grouped record (prefill) decodes the experts that have rows into a bf16 scratch first (:func:`decode_experts`: a
   graph-safe pass that reads the expert counts on the device) and runs the bf16 grouped body on it.
 

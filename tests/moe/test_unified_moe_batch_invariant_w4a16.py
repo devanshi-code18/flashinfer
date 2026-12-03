@@ -199,6 +199,63 @@ def test_grouped_gemm_decodes_to_the_bf16_bits_at_every_record():
                 )
 
 
+def test_in_kernel_decode_takes_the_whole_scale_range():
+    """The decoding swapped body at the scale bytes' edges -- 0 (``2^-127``, a bf16 subnormal), 1, 2, 126 .. 128, 250 ..
+    252, and 253 / 254 (the largest codes round to +-inf) -- with every code byte in every row: the bf16 grouped GEMM's
+    bits on ``decode_mxfp4``'s weights at every token tile (the NaN outputs of the inf rows: NaN in both). 255 (NaN) is
+    outside the class's domain."""
+    from flashinfer.fused_moe.batch_invariant.api import grouped_gemm
+    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
+        decode_mxfp4,
+        grouped_gemm_w4a16,
+    )
+    from flashinfer.fused_moe.batch_invariant.blocks.swap import swap_knobs
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    g = torch.Generator().manual_seed(11)
+    E, N, K = 3, 256, 512
+    counts = [9, 0, 40]
+    finite = torch.tensor([0, 1, 2, 126, 127, 128, 250, 251, 252], dtype=torch.uint8)
+    # every byte once per row (K / 2 = 256 bytes), in a per-row order
+    w4 = torch.stack([torch.randperm(256, generator=g) for _ in range(E * N)]).to(
+        torch.uint8
+    )
+    w4 = w4.view(E, N, K // 2)
+    sf = finite[torch.randint(len(finite), (E, N, K // 32), generator=g)]
+    big = torch.arange(N) % 37 == 5  # a few rows carry the overflowing scales
+    sf[:, big, :] = torch.tensor([253, 254], dtype=torch.uint8)[
+        torch.randint(2, (E, int(big.sum()), K // 32), generator=g)
+    ]
+    w4, sf = w4.cuda(), sf.cuda()
+    cnt = torch.tensor(counts, dtype=torch.int32, device="cuda")
+    Tk = sum(counts)
+    a = (torch.rand(Tk + 32, K, generator=g) * 2 - 1).to(torch.bfloat16).cuda()
+    ref = grouped_gemm(
+        a,
+        decode_mxfp4(w4, sf),
+        cnt,
+        Knobs((64, 64), (1, 1), False, True, "m", 1),
+        "plain",
+        torch.float32,
+        Tk=Tk,
+    )
+    assert ref.isinf().any() and ref.isfinite().any()
+    nan = ref.isnan()
+    for tn in (8, 16, 32):
+        got = grouped_gemm_w4a16(
+            a,
+            w4,
+            sf,
+            cnt,
+            swap_knobs(tn, weight_tile=128),
+            "plain",
+            torch.float32,
+            Tk=Tk,
+        )
+        assert torch.equal(got.isnan(), nan), tn
+        assert torch.equal(bits(got)[~nan], bits(ref)[~nan]), tn
+
+
 @pytest.mark.parametrize(
     "act,params,gated",
     [

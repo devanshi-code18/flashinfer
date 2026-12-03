@@ -5,14 +5,17 @@
 The class is the bf16 class on the decoded weights (:mod:`..spec_w4a16`): an MXFP4 element ``e2m1 * 2^(s - 127)`` is a bf16
 value (bf16 carries the UE8M0 exponent's 8 bits and bias, e2m1 one mantissa bit), so the MMA reads exactly the bf16
 operands the bf16 class reads from the dequantized weights and folds them in the bf16 class's ``mma16`` order. Only the
-origin of the weight stage changes: the TMA brings the packed e2m1 bytes of the weight tile (``(128, tile_k / 2)`` bytes,
-the expert as the batch coordinate) into a raw ring beside the token box; a transform warpgroup (one weight row per
-thread) reads the row's four UE8M0 bytes of the k-tile (one 32-bit word, staged by the same TMA stage from the scales'
-k-tile-major copy ``(N, K / 128, E)`` of 32-bit words), decodes 32 elements per scale (``cvt`` e2m1 -> bf16, then one
-``mul.rn.bf16x2`` by the power of two: exact) and stores them into the bf16 A stage in the MMA's swizzled layout, fences
-the generic-proxy stores for the tensor core and arrives on the stage's transform barrier. The MMA warp waits on the TMA's
-barrier (the token box) and the transform's (the weights) and releases both with its commit. A placement: the same bits as
-the bf16 swapped body on the decoded weights (the tests compare them bitwise).
+origin of the weight operand changes: the TMA brings the packed e2m1 bytes of the weight tile (``(128, tile_k / 2)``
+bytes in the 64-byte swizzle, the expert as the batch coordinate) into a raw ring beside the token box; a transform
+warpgroup (one weight row per thread, the row = the thread's TMEM lane) reads the row's four UE8M0 bytes of the k-tile (one
+32-bit word, staged by the same TMA stage from the scales' k-tile-major copy ``(N, K / 128, E)`` of 32-bit words), decodes
+32 elements per scale (``cvt`` e2m1 -> bf16, then one ``mul.rn.bf16x2`` by the power of two: exact) and stores them into the
+tensor memory with ``tcgen05.st`` (a thread a lane, a 32-bit column a bf16 pair in K order), where the MMA reads its A
+operand (``kind::f16``, A from TMEM, B the token box from shared memory): the decoded tile never goes through shared memory.
+Two transform warpgroups take the k-steps in turn. The MMA warp waits on the TMA's barrier (the token box) and the
+transform's (the weights) and releases both with its commit; ``tcgen05.fence`` orders the TMEM stores and the MMA's reads
+around those hand-offs. A placement: the same bits as the bf16 swapped body on the decoded weights (the tests compare them
+bitwise).
 
 Scope of the prototype: the box form (no gather), the 128-row weight tile (one row per transform thread), ``K`` a multiple
 of 128 (one 32-bit word of scale bytes per row per k-tile is never split), rows of the weight beyond ``N`` read as zeros.
@@ -50,17 +53,21 @@ from .swap import (
 )
 
 #: The transform warpgroups: each decodes whole k-steps (one weight row per thread), the groups taking the k-steps in turn
-#: (a placement). One group: on B200 two or three gave no gain; the likely limit is the decoded stage's round trip through
-#: shared memory (written by the transform, read back by the MMA: about 85 KB of shared-memory traffic per k-step).
-TRANSFORM_GROUPS = 1
+#: (a placement). B200, Kimi-K3 shapes: two groups 5-8% faster than one (the decode is ALU-bound once the TMEM path and the
+#: swizzled raw ring removed the shared-memory traffic); deeper decoded rings no faster.
+TRANSFORM_GROUPS = 2
 TRANSFORM_WARPS = 4 * TRANSFORM_GROUPS
 W4A16_WEIGHT_TILE = 128
-#: Elements per UE8M0 scale (the OCP MX block) and per k-tile of the swapped stage (two swizzle atoms of bf16).
+#: Elements per UE8M0 scale (the OCP MX block).
 MX_BLOCK = 32
+#: Columns per ``tcgen05.st`` (a 32-bit column a bf16 pair): 32 columns = two MX blocks, stored as soon as they are decoded
+#: (a whole 64-column k-tile at once needs 64 live registers: more than the four-epilogue-warpgroup records leave).
+TMEM_ST_COLS = 32
+ST_BLOCKS = 2 * TMEM_ST_COLS // MX_BLOCK
 W4A16_K_ALIGN = 128
-#: The decoded bf16 operand ring (two stages: the transform fills one while the MMA reads the other) and the cap of the raw
-#: ring beside it: the raw ring (packed codes, scale words, token box) takes the rest of shared memory (a placement; on B200
-#: deeper raw or bf16 rings did not move the time, see ``TRANSFORM_GROUPS``).
+#: The decoded operand ring in TMEM (one stage per transform group plus one: the MMA reads one while the groups fill the
+#: others; ``tile_k / 2`` columns a stage) and the cap of the raw ring (packed codes, scale words, token box), which takes
+#: the shared memory.
 W4A16_T_STAGES = TRANSFORM_GROUPS + 1
 W4A16_RAW_STAGES_MAX = 16
 SMEM_CAPACITY = (
@@ -121,6 +128,23 @@ def mxfp4x32_to_bf16(w0, w1, w2, w3, s, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def tcgen05_fence(kind: str, *, loc=None, ip=None):
+    """``tcgen05.fence::before_thread_sync`` / ``after_thread_sync``: orders the tcgen05 operations (the TMEM stores, the
+    MMA's reads) around the mbarrier hand-offs between the transform warps and the MMA warp."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"tcgen05.fence::{kind};",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def w4a16_producer_loop(
     st,
@@ -142,8 +166,9 @@ def w4a16_producer_loop(
     n_stages: cutlass.Constexpr,
 ):
     """The swapped body's TMA producer (:func:`.swap.swap_tma_producer_loop`) with the packed weight bytes in place of the
-    bf16 weight tile: per k-tile the raw weight box and the token box on one stage barrier; the first tile's weight boxes
-    before the programmatic-dependent-launch wait, as there."""
+    bf16 weight tile: per k-tile the raw weight box, its scale words and the token box on one stage barrier; the first
+    stages' weight boxes are issued before their token boxes (the kernel waits for the predecessor grid at entry, for the
+    group tables, so no load overlaps the predecessor's tail)."""
     work_tile = tile_sched.initial_work_tile_info()
     n_pre = cutlass.min(Int32(n_stages), k_tile_cnt)
     if not work_tile.is_valid_tile:
@@ -249,28 +274,38 @@ def w4a16_transform_loop(
     num_stages: cutlass.Constexpr,
     num_t_stages: cutlass.Constexpr,
     sRaw: cute.Tensor,
-    sW: cute.Tensor,
+    sA: cute.Tensor,
     sSF: cute.Tensor,
-    tid: Int32,
+    row: Int32,
+    group: Int32,
     tile_k: cutlass.Constexpr,
 ):
-    """The transform warpgroups: thread ``tid`` decodes weight row ``tid % 128`` of the k-steps whose index is ``tid // 128``
-    modulo ``TRANSFORM_GROUPS``, k-tiles ascending, the TMA ring's
-    stages in its order (waits on the TMA's full barrier, never releases it: the MMA's commit does, after it read the token
-    box) into the bf16 A stage of the same index (acquired from the transform ring, whose release is the MMA's commit)."""
+    """The transform warpgroups: thread ``row`` of group ``group`` decodes weight row ``row`` of the k-steps whose index is
+    ``group`` modulo ``TRANSFORM_GROUPS``, k-tiles ascending, the TMA ring's stages in its order (waits on the TMA's full
+    barrier, never releases it: the MMA's commit does, after it read the token box) into the TMEM A stage of the transform
+    ring (whose release is the MMA's commit). ``row`` is the thread's TMEM lane (``32 (warp % 4) + lane``: a warp reaches
+    its lane quadrant only); the decoded row goes to its lane with ``tcgen05.st.32x32b`` (a thread a lane, a 32-bit column a
+    bf16 pair in K order), two MX blocks per store."""
     ab_state = pipeline.make_pipeline_state(
         pipeline.PipelineUserType.Consumer, num_stages
     )
     t_state = pipeline.make_pipeline_state(
         pipeline.PipelineUserType.Producer, num_t_stages
     )
-    group = (
-        tid // W4A16_WEIGHT_TILE
-    )  # the warpgroup: it decodes the k-steps of its residue modulo TRANSFORM_GROUPS
-    row = tid % W4A16_WEIGHT_TILE
     nblk = tile_k // MX_BLOCK
-    raw = cute.make_rmem_tensor(cute.make_layout(4 * nblk), Uint32)
-    vec = cute.make_rmem_tensor(cute.make_layout(4), Uint32)
+    raw8 = cute.make_rmem_tensor(cute.make_layout(16 * nblk), cutlass.Uint8)
+    raw = cute.recast_tensor(raw8, Uint32)
+    atom = cute.make_copy_atom(
+        tcgen05.St32x32bOp(tcgen05.Repetition(TMEM_ST_COLS)), cutlass.BFloat16
+    )
+    r2t = tcgen05.make_tmem_copy(atom, sA[(None, None, None, 0)])
+    thr_r2t = r2t.get_slice(row)
+    tDtA = thr_r2t.partition_D(sA)  # (CPY, 1, 1, column group, stage)
+    # the row's decoded k-tile: register order = K order (the column groups the last mode)
+    rA = cute.make_rmem_tensor(
+        thr_r2t.partition_S(sA[(None, None, None, 0)]).shape, cutlass.BFloat16
+    )
+    rA32 = cute.recast_tensor(rA, Uint32)
     step = Int32(0)
     work_tile = tile_sched.initial_work_tile_info()
     while work_tile.is_valid_tile:
@@ -279,13 +314,20 @@ def w4a16_transform_loop(
                 ab_pipeline.consumer_wait(ab_state)
                 t_pipeline.producer_acquire(t_state)
                 stage = ab_state.index  # the raw ring's stage
-                ts = t_state.index  # the bf16 ring's stage
+                ts = t_state.index  # the decoded ring's stage
+                tcgen05_fence(
+                    "after_thread_sync"
+                )  # the MMA's reads of the stage are complete
                 # the row's four scale bytes of the k-tile, staged with its codes (a row past the weight's end reads the
                 # TMA's zero fill: zero codes, never stored)
                 word = Uint32(sSF[(row, stage)])
-                cute.autovec_copy(
-                    cute.recast_tensor(sRaw[(row, None, stage)], Uint32), raw
-                )
+                row_bytes = sRaw[(row, None, stage)]
+                for j in cutlass.range_constexpr(nblk):
+                    # block j: 16 bytes, one 16-byte chunk of the swizzled row (read as bytes: the swizzle is in bytes)
+                    cute.autovec_copy(
+                        cute.logical_divide(row_bytes, cute.make_layout(16))[(None, j)],
+                        cute.logical_divide(raw8, cute.make_layout(16))[(None, j)],
+                    )
                 for j in cutlass.range_constexpr(nblk):
                     o = mxfp4x32_to_bf16(
                         raw[4 * j],
@@ -294,19 +336,19 @@ def w4a16_transform_loop(
                         raw[4 * j + 3],
                         (word >> Uint32(8 * j)) & Uint32(0xFF),
                     )
-                    for c in cutlass.range_constexpr(4):
-                        for q in cutlass.range_constexpr(4):
-                            vec[q] = o[4 * c + q]
-                        # element 32 j + 8 c: the MMA's 16-wide K block 2 j + c // 2, the half c % 2 of it
-                        dst = sW[((row, None), 0, 2 * j + c // 2, ts)]
-                        dst8 = cute.logical_divide(dst, cute.make_layout(8))[
-                            (None, c % 2)
-                        ]
-                        cute.autovec_copy(
-                            cute.recast_tensor(vec, cutlass.BFloat16), dst8
+                    for w in cutlass.range_constexpr(16):
+                        rA32[16 * j + w] = o[w]
+                    if cutlass.const_expr((j + 1) % ST_BLOCKS == 0):
+                        # column group h (K elements 2 TMEM_ST_COLS h ..), stored as soon as its blocks are decoded
+                        h = j // ST_BLOCKS
+                        cute.copy(
+                            r2t,
+                            rA[(None, None, None, h)],
+                            tDtA[(None, None, None, h, ts)],
                         )
-                # the generic-proxy stores become visible to the tensor core's reads before the arrival
-                cute.arch.fence_view_async_shared()
+                # the TMEM stores complete (tcgen05.wait::st) and are ordered before the arrival
+                cute.arch.fence_view_async_tmem_store()
+                tcgen05_fence("before_thread_sync")
                 t_pipeline.producer_commit(t_state)
             ab_state.advance()
             t_state.advance()
@@ -349,6 +391,9 @@ def w4a16_mma_loop(
         for k_tile in range(k_tile_cnt):
             handle = ab_consumer.wait_and_advance(peek_full)
             t_pipeline.consumer_wait(t_state)
+            tcgen05_fence(
+                "after_thread_sync"
+            )  # the transform's TMEM stores of the stage are complete
             for j in lowering.inner_steps():
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, lowering.accumulate(k_tile, j))
                 cute.gemm(
@@ -356,7 +401,7 @@ def w4a16_mma_loop(
                     tCtAcc,
                     tCrA[
                         (None, None, j, t_state.index)
-                    ],  # the decoded weights: the bf16 ring
+                    ],  # the decoded weights: the TMEM ring
                     tCrB[(None, None, j, handle.index)],  # the token box: the raw ring
                     tCtAcc,
                 )
@@ -375,8 +420,8 @@ def w4a16_mma_loop(
 
 class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
     """``out[p, n] = chain(sum_k rows[p, k] deq(w)[n, k, e(p)])``: the bf16 swapped body (the chain is a bf16 class's chain)
-    with the weight stage decoded from MXFP4 in the kernel. Warp roles: the epilogue warpgroup(s), the MMA warp, the TMA warp,
-    then the transform warpgroup."""
+    with the weight operand decoded from MXFP4 into TMEM in the kernel. Warp roles: the epilogue warpgroup(s), the MMA warp,
+    the TMA warp, then the transform warpgroups."""
 
     def __init__(self, knobs: Knobs, chain: GroupedEpilogueBlock):
         super().__init__(knobs, chain)
@@ -431,7 +476,12 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
         ), st.cta_tile_shape_mnk
         self.xch_layout = None
         tkb = tile_k // 2
-        raw_one = cute.make_layout((W4A16_WEIGHT_TILE, tkb), stride=(tkb, 1))
+        # the code box: (128 rows, tile_k / 2 bytes) in the 64-byte swizzle (16-byte chunks XOR the row's bits 1-2): a
+        # transform thread reads its row's chunks; row-major, eight consecutive rows would hit two bank groups (4-way)
+        raw_sw = cute.make_swizzle(2, 4, 3)
+        raw_one = cute.make_composed_layout(
+            raw_sw, 0, cute.make_layout((W4A16_WEIGHT_TILE, tkb), stride=(tkb, 1))
+        )
         atom_raw, tensor_raw = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(),
             w4,
@@ -464,26 +514,36 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
             + 4 * W4A16_WEIGHT_TILE
             + cute.size_in_bytes(st.b_dtype, b_one)
         )
-        # the two rings: the decoded bf16 operand (W4A16_T_STAGES) and the raw stages in the rest of shared memory
+        # the decoded operand's ring in TMEM (W4A16_T_STAGES) and the raw stages in the shared memory
         self.num_t_stage = W4A16_T_STAGES
-        a_staged = sm100_utils.make_smem_layout_a(
-            st.tiled_mma, st.mma_tiler, st.a_dtype, self.num_t_stage
+        # the plan's instruction with the A operand read from TMEM (the same kind::f16 shape, B from shared memory)
+        self.tiled_mma = sm100_utils.make_trivial_tiled_mma(
+            st.a_dtype,
+            st.b_dtype,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            ACC_DTYPE,
+            tcgen05.CtaGroup.ONE,
+            st.mma_tiler[:2],
+            tcgen05.OperandSource.TMEM,
         )
-        a_bytes = self.num_t_stage * W4A16_WEIGHT_TILE * tile_k * 2
         self.num_raw_stage = min(
             W4A16_RAW_STAGES_MAX,
-            (SMEM_CAPACITY - ops.table_bytes - a_bytes - 4096)
-            // self.num_tma_load_bytes,
+            (SMEM_CAPACITY - ops.table_bytes - 4096) // self.num_tma_load_bytes,
         )
         b_staged = sm100_utils.make_smem_layout_b(
             st.tiled_mma, st.mma_tiler, st.b_dtype, self.num_raw_stage
         )
-        raw_staged = cute.make_layout(
-            (W4A16_WEIGHT_TILE, tkb, self.num_raw_stage),
-            stride=(tkb, 1, W4A16_WEIGHT_TILE * tkb),
+        raw_staged = cute.make_composed_layout(
+            raw_sw,
+            0,
+            cute.make_layout(
+                (W4A16_WEIGHT_TILE, tkb, self.num_raw_stage),
+                stride=(tkb, 1, W4A16_WEIGHT_TILE * tkb),
+            ),
         )
         self.kernel_w4(
-            st.tiled_mma,
+            self.tiled_mma,
             atom_raw,
             tensor_raw,
             atom_tok,
@@ -493,7 +553,6 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
             out,
             counts,
             st.cluster_layout_vmnk,
-            a_staged,
             b_staged,
             raw_staged,
             st.epi_tile,
@@ -518,9 +577,8 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
         mOut: cute.Tensor,
         counts: cute.Tensor,
         cluster_layout_vmnk: cute.Layout,
-        a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
-        raw_smem_layout_staged: cute.Layout,
+        raw_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
     ):
         st = self.st
@@ -588,8 +646,10 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        # the epilogue warps, the MMA warp and the transform warps retrieve the TMEM base
         tmem_alloc_barrier = pipeline.NamedBarrier(
-            barrier_id=BAR_TMEM_ALLOC, num_threads=32 * (len(self.epilogue_warps) + 1)
+            barrier_id=BAR_TMEM_ALLOC,
+            num_threads=32 * (len(self.epilogue_warps) + 1 + TRANSFORM_WARPS),
         )
         epi_join = pipeline.NamedBarrier(
             barrier_id=BAR_EPI_JOIN, num_threads=32 * len(self.epilogue_warps)
@@ -609,12 +669,6 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
             build_group_tables(counts, E, tn, s_off, s_pre)
         pipeline_init_arrive(cluster_shape_mn=(1, 1), is_relaxed=True)
 
-        sW = smem.allocate_tensor(
-            element_type=st.a_dtype,
-            layout=a_smem_layout_staged.outer,
-            byte_alignment=128,
-            swizzle=a_smem_layout_staged.inner,
-        )
         sTok = smem.allocate_tensor(
             element_type=st.b_dtype,
             layout=b_smem_layout_staged.outer,
@@ -623,8 +677,9 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
         )
         sRaw = smem.allocate_tensor(
             element_type=cutlass.Uint8,
-            layout=raw_smem_layout_staged,
-            byte_alignment=128,
+            layout=raw_smem_layout_staged.outer,
+            byte_alignment=1024,
+            swizzle=raw_smem_layout_staged.inner,
         )
         sSF = smem.allocate_tensor(
             element_type=cutlass.Uint32,
@@ -660,12 +715,20 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
         b_cta_layout = cute.make_layout(
             cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape
         )
-        tCrW = tiled_mma.make_fragment_A(sW)
         tCrTok = tiled_mma.make_fragment_B(sTok)
         acc_shape = tiled_mma.partition_shape_C(st.mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(
             cute.append(acc_shape, st.num_acc_stage)
         )
+        # the TMEM columns: the accumulator stages, then the decoded A stages (bf16 pairs: tile_k / 2 columns each). The A
+        # fragment is made from its shape (a TMEM operand), not from a shared-memory layout.
+        tCtA_fake = thr_mma.make_fragment_A(
+            tiled_mma.partition_shape_A((W4A16_WEIGHT_TILE, tile_k, self.num_t_stage))
+        )
+        acc_cols = tcgen05.find_tmem_tensor_col_offset(tCtAcc_fake)
+        a_cols = tcgen05.find_tmem_tensor_col_offset(tCtA_fake)
+        tmem_cols = max(32, 1 << (acc_cols + a_cols - 1).bit_length())
+        assert tmem_cols <= 512, (acc_cols, a_cols, "TMEM columns")
         pipeline_init_wait(cluster_shape_mn=(1, 1))
         cute.arch.barrier()  # the group tables are complete
 
@@ -697,6 +760,12 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
             tile_sched = GroupScheduler.create(
                 s_off, s_pre, counts, E, N, tn, wt, 1, raster_m, 0, 0
             )
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
+            a_dst = cute.make_tensor(
+                cute.recast_ptr(tmem_ptr + acc_cols, dtype=cutlass.BFloat16),
+                tCtA_fake.layout,
+            )
             w4a16_transform_loop(
                 k_tile_cnt,
                 tile_sched,
@@ -705,15 +774,21 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
                 self.num_raw_stage,
                 self.num_t_stage,
                 sRaw,
-                sW,
+                a_dst,
                 sSF[(None, 0, None)],
-                tidx - 32 * self.transform_warp0,
+                # the weight row = the TMEM lane: the warp's lane quadrant (warp % 4) and its lane
+                (warp_idx % 4) * 32 + cute.arch.lane_idx(),
+                (warp_idx - self.transform_warp0) // 4,
                 tile_k,
             )
         if warp_idx == mma_warp:
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
+            tCrA_mma = cute.make_tensor(
+                cute.recast_ptr(tmem_ptr + acc_cols, dtype=cutlass.BFloat16),
+                tCtA_fake.layout,
+            )
             tile_sched = GroupScheduler.create(
                 s_off, s_pre, counts, E, N, tn, wt, 1, raster_m, 0, 0
             )
@@ -727,12 +802,12 @@ class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
                 ab_consumer,
                 t_pipeline,
                 acc_pipeline,
-                tCrW,
+                tCrA_mma,
                 tCrTok,
                 tCtAcc_base,
             )
         if warp_idx < len(self.epilogue_warps):
-            tmem.allocate(st.num_tmem_alloc_cols)
+            tmem.allocate(tmem_cols)
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -772,6 +847,7 @@ def w4a16_kernel_name(cfg: Knobs, chain: GroupedEpilogueBlock) -> str:
     e = _swap_epi_wgs(chain, knobs.tile_n)
     return jit.sanitize_symbol_name(
         f"swapped_w4a16_{chain.describe()}_{knobs.describe()}"
+        + "_tmem"
         + (f"_e{e}" if e > 1 else "")
     )
 
