@@ -356,7 +356,7 @@ def grouped_gemm_w4a16(
     None then), made
     here when not given."""
     from .api import _DTYPE_OF, _OUT, _check_grouped_chain, _grouped_out
-    from .blocks.swap_w4a16 import get_compiled_swapped_w4a16
+    from .blocks.swap_w4a16 import K256_MAX_TOKEN_TILE, get_compiled_swapped_w4a16
 
     E, N, KB = w4.shape
     K = 2 * KB
@@ -374,7 +374,9 @@ def grouped_gemm_w4a16(
     out = _grouped_out(
         "grouped_gemm_w4a16", out, Tk, n_out, _DTYPE_OF[chain.out_fmt], a.device
     )
-    kernel = get_compiled_swapped_w4a16(config, chain)
+    # the 256-element k-step where K allows it and the token tile streams the weights (a placement)
+    k256 = K % (2 * K_ALIGN) == 0 and config.tile_n <= K256_MAX_TOKEN_TILE
+    kernel = get_compiled_swapped_w4a16(config, chain, k256)
     if Tk == 0:
         return out
     if grid is None:
