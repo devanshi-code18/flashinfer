@@ -6,19 +6,20 @@ The class is the bf16 class on the decoded weights (:mod:`..spec_w4a16`): an MXF
 value (bf16 carries the UE8M0 exponent's 8 bits and bias, e2m1 one mantissa bit), so the MMA reads exactly the bf16
 operands the bf16 class reads from the dequantized weights and folds them in the bf16 class's ``mma16`` order. Only the
 origin of the weight operand changes: the TMA brings the packed e2m1 bytes of the weight tile (``(128, tile_k / 2)``
-bytes in the 64-byte swizzle, the expert as the batch coordinate) into a raw ring beside the token box; a transform
-warpgroup (one weight row per thread, the row = the thread's TMEM lane) reads the row's four UE8M0 bytes of the k-tile (one
-32-bit word, staged by the same TMA stage from the scales' k-tile-major copy ``(N, K / 128, E)`` of 32-bit words), decodes
-32 elements per scale (``cvt`` e2m1 -> bf16, then one ``mul.rn.bf16x2`` by the power of two: exact) and stores them into the
-tensor memory with ``tcgen05.st`` (a thread a lane, a 32-bit column a bf16 pair in K order), where the MMA reads its A
-operand (``kind::f16``, A from TMEM, B the token box from shared memory): the decoded tile never goes through shared memory.
-Two transform warpgroups take the k-steps in turn. The MMA warp waits on the TMA's barrier (the token box) and the
-transform's (the weights) and releases both with its commit; ``tcgen05.fence`` orders the TMEM stores and the MMA's reads
-around those hand-offs. A placement: the same bits as the bf16 swapped body on the decoded weights (the tests compare them
-bitwise).
+bytes in the 64-byte swizzle, 128-byte at the 256-element k-step; the expert as the batch coordinate) into a raw ring beside
+the token box; a transform warpgroup (one weight row per thread, the row = the thread's TMEM lane) reads the row's UE8M0
+bytes of the k-tile (32-bit words of four, staged by the same TMA stage from the scales' k-tile-major copy ``(N, K / 128,
+E)``), decodes 32 elements per scale (``cvt`` e2m1 -> bf16, then one ``mul.rn.bf16x2`` by the power of two: exact) and
+stores them into the tensor memory with ``tcgen05.st`` (a thread a lane, a 32-bit column a bf16 pair in K order), where the
+MMA reads its A operand (``kind::f16``, A from TMEM, B the token box from shared memory): the decoded tile never goes
+through shared memory. Two transform warpgroups take the k-steps in turn. The MMA warp waits on the TMA's barrier (the
+token box) and the transform's (the weights) and releases both with its commit; ``tcgen05.fence`` orders the TMEM stores
+and the MMA's reads around those hand-offs. A placement: the same bits as the bf16 swapped body on the decoded weights (the
+tests compare them bitwise).
 
-Scope of the prototype: the box form (no gather), the 128-row weight tile (one row per transform thread), ``K`` a multiple
-of 128 (one 32-bit word of scale bytes per row per k-tile is never split), rows of the weight beyond ``N`` read as zeros.
+Scope: the box form (no gather), the 128-row weight tile (one row per transform thread), token tiles of 8 .. 256 tokens
+(:data:`W4A16_TOKEN_TILES`), ``K`` a multiple of 128 (256 for the long k-step of the narrow tiles), rows of the weight
+beyond ``N`` read as zeros.
 """
 
 from __future__ import annotations
