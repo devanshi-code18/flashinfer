@@ -1,0 +1,77 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""The W4A16 batch-invariant MoE backend of the unified MoE layer (``BatchInvariantW4A16Config`` ->
+``BatchInvariantW4A16Runner``): the classes ``moe.w4a16.<act>`` (MXFP4 expert weights x bf16 activations) on SM100 /
+SM103 / SM107.
+
+The class is the bf16 class on the decoded weights (:mod:`.spec_w4a16`), so the runner is the bf16 runner
+(:class:`.runner.BatchInvariantMoeRunner`: bf16 activations, every routing input mode, every typed activation, the
+expert-parallel shard as dropped slots, the unfinalized triple, the ranked bf16 records as tactics) with the MXFP4 weight
+view and the W4A16 op: its bits are the bf16 backend's on ``MoEWeightsW4A16.dequantize()`` for every tactic.
+"""
+
+from __future__ import annotations
+
+from typing import List
+
+import torch
+
+from ..api import QuantFormat
+from .runner import BatchInvariantMoeRunner
+from .spec_w4a16 import CLASS
+
+
+class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
+    """The unified layer's runner for the batch-invariant W4A16 MoE classes."""
+
+    backend_key = "batch_invariant_w4a16"
+    supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.BF16),)
+
+    CLASS = CLASS
+    TACTIC_TAG = "moe.w4a16-v1"
+    N_WEIGHT_TENSORS = 6
+
+    def _weights_from_view(self, view):
+        from .api_w4a16 import MoEWeightsW4A16
+
+        return MoEWeightsW4A16.from_view(view)
+
+    def _weight_tensors(self, w) -> List[torch.Tensor]:
+        return [w.w1i, w.s1, w.w2, w.s2, w.s1t, w.s2t]
+
+    def _weights_from_tensors(self, a, tensors: List[torch.Tensor]):
+        from .api_w4a16 import MoEWeightsW4A16
+
+        w1i, s1, w2, s2, s1t, s2t = tensors
+        return MoEWeightsW4A16(w1i, s1, w2, s2, a.gated, a.act, a.params, s1t, s2t)
+
+    def _launch(self, x, ids, wts, w, out, c1, c2, plan, inputs):
+        from .api_w4a16 import fused_moe_w4a16
+
+        if not self.config.finalize.do_finalize:
+            _, im = fused_moe_w4a16(
+                x,
+                ids,
+                wts,
+                w,
+                out=out,
+                config1=c1,
+                config2=c2,
+                plan=plan,
+                return_intermediates=True,
+                finalize=False,
+            )
+            weights_dtype = getattr(inputs, "weights_dtype", torch.float32)
+            return [im["y"], wts.to(weights_dtype), im["dest"].reshape(-1)]
+        fused_moe_w4a16(
+            x,
+            ids,
+            wts,
+            w,
+            out=out,
+            config1=c1,
+            config2=c2,
+            plan=plan,
+            w_round=getattr(inputs, "w_round", False),
+        )
+        return out

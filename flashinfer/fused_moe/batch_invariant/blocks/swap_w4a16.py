@@ -1,0 +1,831 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""The swapped body of the W4A16 classes (MXFP4 expert weights x bf16 tokens): the weights decoded inside the kernel.
+
+The class is the bf16 class on the decoded weights (:mod:`..spec_w4a16`): an MXFP4 element ``e2m1 * 2^(s - 127)`` is a bf16
+value (bf16 carries the UE8M0 exponent's 8 bits and bias, e2m1 one mantissa bit), so the MMA reads exactly the bf16
+operands the bf16 class reads from the dequantized weights and folds them in the bf16 class's ``mma16`` order. Only the
+origin of the weight stage changes: the TMA brings the packed e2m1 bytes of the weight tile (``(128, tile_k / 2)`` bytes,
+the expert as the batch coordinate) into a raw ring beside the token box; a transform warpgroup (one weight row per
+thread) reads the row's four UE8M0 bytes of the k-tile (one 32-bit word, staged by the same TMA stage from the scales'
+k-tile-major copy ``(N, K / 128, E)`` of 32-bit words), decodes 32 elements per scale (``cvt`` e2m1 -> bf16, then one
+``mul.rn.bf16x2`` by the power of two: exact) and stores them into the bf16 A stage in the MMA's swizzled layout, fences
+the generic-proxy stores for the tensor core and arrives on the stage's transform barrier. The MMA warp waits on the TMA's
+barrier (the token box) and the transform's (the weights) and releases both with its commit. A placement: the same bits as
+the bf16 swapped body on the decoded weights (the tests compare them bitwise).
+
+Scope of the prototype: the box form (no gather), the 128-row weight tile (one row per transform thread), ``K`` a multiple
+of 128 (one 32-bit word of scale bytes per row per k-tile is never split), rows of the weight beyond ``N`` read as zeros.
+"""
+
+from __future__ import annotations
+
+import functools
+from typing import Any, Callable
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+import cutlass.pipeline as pipeline
+import cutlass.utils as utils
+import cutlass.utils.blackwell_helpers as sm100_utils
+from cutlass import Int32, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+
+from ....batch_invariant import jit
+from ....gemm.batch_invariant.blocks.operands import ACC_DTYPE, BAR_TMEM_ALLOC
+from ....gemm.batch_invariant.generator import Knobs
+from ...cute_dsl.blackwell.moe_w4a16_utils import _HAS_DIRECT_FP4_TO_BF16_CVT
+from .. import pdl
+from .epilogue import BAR_EPI_JOIN, GroupedEpilogueBlock
+from .scheduler import MAX_E, GroupScheduler, build_group_tables
+from .swap import (
+    SwappedGroupedGemm,
+    is_swapped_record,
+    plan_knobs_of,
+    swapped_epilogue_loop,
+)
+
+#: The transform warpgroups: each decodes whole k-steps (one weight row per thread), the groups taking the k-steps in turn
+#: (a placement). One group: on B200 two or three gave no gain; the likely limit is the decoded stage's round trip through
+#: shared memory (written by the transform, read back by the MMA: about 85 KB of shared-memory traffic per k-step).
+TRANSFORM_GROUPS = 1
+TRANSFORM_WARPS = 4 * TRANSFORM_GROUPS
+W4A16_WEIGHT_TILE = 128
+#: Elements per UE8M0 scale (the OCP MX block) and per k-tile of the swapped stage (two swizzle atoms of bf16).
+MX_BLOCK = 32
+W4A16_K_ALIGN = 128
+#: The decoded bf16 operand ring (two stages: the transform fills one while the MMA reads the other) and the cap of the raw
+#: ring beside it: the raw ring (packed codes, scale words, token box) takes the rest of shared memory (a placement; on B200
+#: deeper raw or bf16 rings did not move the time, see ``TRANSFORM_GROUPS``).
+W4A16_T_STAGES = TRANSFORM_GROUPS + 1
+W4A16_RAW_STAGES_MAX = 16
+SMEM_CAPACITY = (
+    232448  # sm_100 / sm_103 / sm_107: 227 KB of dynamic shared memory per CTA
+)
+
+
+@dsl_user_op
+def mxfp4x32_to_bf16(w0, w1, w2, w3, s, *, loc=None, ip=None):
+    """One 32-element MXFP4 block -- 16 bytes as four words, the low nibble of a byte the even element -- and its UE8M0
+    byte ``s`` -> 16 words of bf16 pairs, ``bf16(e2m1) * 2^(s - 127)`` by one ``mul.rn``: exact for ``s <= 252`` (``s = 0``
+    is ``2^-127``, a bf16 subnormal), the largest codes at 253 / 254 round to +-inf, ``s = 255`` is NaN (the MX encoding)."""
+    lines = [
+        "{",
+        ".reg .b8 q<16>;",
+        ".reg .b32 t, sc;",
+        ".reg .pred p0, p1;",
+    ]
+    if not _HAS_DIRECT_FP4_TO_BF16_CVT:
+        lines.append(".reg .b32 h; .reg .b16 lo, hi; .reg .f32 fa, fb;")
+    for w in range(4):
+        lines.append(
+            f"mov.b32 {{q{4 * w}, q{4 * w + 1}, q{4 * w + 2}, q{4 * w + 3}}}, ${16 + w};"
+        )
+    lines += [
+        "shl.b32 t, $20, 7;",
+        "setp.eq.u32 p0, $20, 0;",
+        "selp.b32 t, 64, t, p0;",
+        "setp.eq.u32 p1, $20, 255;",
+        "selp.b32 t, 32704, t, p1;",
+        "prmt.b32 sc, t, t, 0x1010;",
+    ]
+    for i in range(16):
+        if _HAS_DIRECT_FP4_TO_BF16_CVT:
+            lines.append(f"cvt.rn.bf16x2.e2m1x2 ${i}, q{i};")
+        else:
+            # e2m1 -> f16 is exact and f16 -> f32 -> bf16 is exact for e2m1 values
+            lines.append(
+                f"cvt.rn.f16x2.e2m1x2 h, q{i}; mov.b32 {{lo, hi}}, h; cvt.f32.f16 fa, lo; cvt.f32.f16 fb, hi; "
+                f"cvt.rn.bf16x2.f32 ${i}, fb, fa;"
+            )
+        lines.append(f"mul.rn.bf16x2 ${i}, ${i}, sc;")
+    lines.append("}")
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([Uint32.mlir_type] * 16),
+        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (w0, w1, w2, w3, s)],
+        "\n".join(lines),
+        ",".join(["=r"] * 16 + ["r"] * 5),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(Uint32.mlir_type, result, [i], loc=loc, ip=ip))
+        for i in range(16)
+    )
+
+
+@cute.jit
+def w4a16_producer_loop(
+    st,
+    k_tile_cnt: Int32,
+    tile_sched,
+    tma_producer,
+    tma_atom_raw: cute.CopyAtom,
+    tma_atom_tok: cute.CopyAtom,
+    tRgR: cute.Tensor,
+    tRsR: cute.Tensor,
+    mTok_nkl: cute.Tensor,
+    sTok: cute.Tensor,
+    thr_mma,
+    b_cta_coord,
+    b_cta_layout,
+    tma_atom_sf: cute.CopyAtom,
+    tSgS: cute.Tensor,
+    tSsS: cute.Tensor,
+    n_stages: cutlass.Constexpr,
+):
+    """The swapped body's TMA producer (:func:`.swap.swap_tma_producer_loop`) with the packed weight bytes in place of the
+    bf16 weight tile: per k-tile the raw weight box and the token box on one stage barrier; the first tile's weight boxes
+    before the programmatic-dependent-launch wait, as there."""
+    work_tile = tile_sched.initial_work_tile_info()
+    n_pre = cutlass.min(Int32(n_stages), k_tile_cnt)
+    if not work_tile.is_valid_tile:
+        n_pre = Int32(0)
+    tRgR_slice = tRgR[(None, work_tile.n_tile, None, work_tile.e)]
+    tSgS_slice = tSgS[(None, work_tile.n_tile, None, work_tile.e)]
+    real_tok = cute.domain_offset((work_tile.row0, 0, 0), mTok_nkl)
+    gTok = cute.local_tile(
+        real_tok, cute.slice_(st.mma_tiler, (0, None, None)), (None, None, None)
+    )
+    tCgTok = thr_mma.partition_B(gTok)
+    tTsTok, tTgTok = cpasync.tma_partition(
+        tma_atom_tok,
+        b_cta_coord,
+        b_cta_layout,
+        cute.group_modes(sTok, 0, 3),
+        cute.group_modes(tCgTok, 0, 3),
+    )
+    tTgTok_slice = tTgTok[(None, 0, None, 0)]
+    tma_producer.reset()
+    tok_producer = tma_producer.clone()
+    for _k_tile in cutlass.range(0, n_pre, 1, unroll=1):
+        handle = tma_producer.acquire_and_advance()
+        cute.copy(
+            tma_atom_raw,
+            tRgR_slice[(None, handle.count)],
+            tRsR[(None, handle.index)],
+            tma_bar_ptr=handle.barrier,
+        )
+        cute.copy(
+            tma_atom_sf,
+            tSgS_slice[(None, handle.count)],
+            tSsS[(None, handle.index)],
+            tma_bar_ptr=handle.barrier,
+        )
+    cute.arch.griddepcontrol_wait()  # the token rows are the predecessor's
+    for _k_tile in cutlass.range(0, n_pre, 1, unroll=1):
+        handle = tok_producer.current_handle()
+        cute.copy(
+            tma_atom_tok,
+            tTgTok_slice[(None, handle.count)],
+            tTsTok[(None, handle.index)],
+            tma_bar_ptr=handle.barrier,
+        )
+        tok_producer.advance()
+    k_start = n_pre
+    while work_tile.is_valid_tile:
+        tRgR_slice = tRgR[(None, work_tile.n_tile, None, work_tile.e)]
+        tSgS_slice = tSgS[(None, work_tile.n_tile, None, work_tile.e)]
+        real_tok = cute.domain_offset((work_tile.row0, 0, 0), mTok_nkl)
+        gTok = cute.local_tile(
+            real_tok, cute.slice_(st.mma_tiler, (0, None, None)), (None, None, None)
+        )
+        tCgTok = thr_mma.partition_B(gTok)
+        tTsTok, tTgTok = cpasync.tma_partition(
+            tma_atom_tok,
+            b_cta_coord,
+            b_cta_layout,
+            cute.group_modes(sTok, 0, 3),
+            cute.group_modes(tCgTok, 0, 3),
+        )
+        tTgTok_slice = tTgTok[(None, 0, None, 0)]
+        peek_empty = cutlass.Boolean(1)
+        if k_start < k_tile_cnt:
+            peek_empty = tma_producer.try_acquire()
+        for _k_tile in cutlass.range(k_start, k_tile_cnt, 1, unroll=1):
+            handle = tma_producer.acquire_and_advance(peek_empty)
+            cute.copy(
+                tma_atom_raw,
+                tRgR_slice[(None, handle.count)],
+                tRsR[(None, handle.index)],
+                tma_bar_ptr=handle.barrier,
+            )
+            cute.copy(
+                tma_atom_sf,
+                tSgS_slice[(None, handle.count)],
+                tSsS[(None, handle.index)],
+                tma_bar_ptr=handle.barrier,
+            )
+            cute.copy(
+                tma_atom_tok,
+                tTgTok_slice[(None, handle.count)],
+                tTsTok[(None, handle.index)],
+                tma_bar_ptr=handle.barrier,
+            )
+            peek_empty = cutlass.Boolean(1)
+            if handle.count + 1 < k_tile_cnt:
+                peek_empty = tma_producer.try_acquire()
+        tma_producer.reset()
+        k_start = Int32(0)
+        tile_sched.advance_to_next_work()
+        work_tile = tile_sched.get_current_work()
+    pdl.trigger_late()
+    tma_producer.tail()
+
+
+@cute.jit
+def w4a16_transform_loop(
+    k_tile_cnt: Int32,
+    tile_sched,
+    ab_pipeline,
+    t_pipeline,
+    num_stages: cutlass.Constexpr,
+    num_t_stages: cutlass.Constexpr,
+    sRaw: cute.Tensor,
+    sW: cute.Tensor,
+    sSF: cute.Tensor,
+    tid: Int32,
+    tile_k: cutlass.Constexpr,
+):
+    """The transform warpgroups: thread ``tid`` decodes weight row ``tid % 128`` of the k-steps whose index is ``tid // 128``
+    modulo ``TRANSFORM_GROUPS``, k-tiles ascending, the TMA ring's
+    stages in its order (waits on the TMA's full barrier, never releases it: the MMA's commit does, after it read the token
+    box) into the bf16 A stage of the same index (acquired from the transform ring, whose release is the MMA's commit)."""
+    ab_state = pipeline.make_pipeline_state(
+        pipeline.PipelineUserType.Consumer, num_stages
+    )
+    t_state = pipeline.make_pipeline_state(
+        pipeline.PipelineUserType.Producer, num_t_stages
+    )
+    group = (
+        tid // W4A16_WEIGHT_TILE
+    )  # the warpgroup: it decodes the k-steps of its residue modulo TRANSFORM_GROUPS
+    row = tid % W4A16_WEIGHT_TILE
+    nblk = tile_k // MX_BLOCK
+    raw = cute.make_rmem_tensor(cute.make_layout(4 * nblk), Uint32)
+    vec = cute.make_rmem_tensor(cute.make_layout(4), Uint32)
+    step = Int32(0)
+    work_tile = tile_sched.initial_work_tile_info()
+    while work_tile.is_valid_tile:
+        for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+            if step % TRANSFORM_GROUPS == group:
+                ab_pipeline.consumer_wait(ab_state)
+                t_pipeline.producer_acquire(t_state)
+                stage = ab_state.index  # the raw ring's stage
+                ts = t_state.index  # the bf16 ring's stage
+                # the row's four scale bytes of the k-tile, staged with its codes (a row past the weight's end reads the
+                # TMA's zero fill: zero codes, never stored)
+                word = Uint32(sSF[(row, stage)])
+                cute.autovec_copy(
+                    cute.recast_tensor(sRaw[(row, None, stage)], Uint32), raw
+                )
+                for j in cutlass.range_constexpr(nblk):
+                    o = mxfp4x32_to_bf16(
+                        raw[4 * j],
+                        raw[4 * j + 1],
+                        raw[4 * j + 2],
+                        raw[4 * j + 3],
+                        (word >> Uint32(8 * j)) & Uint32(0xFF),
+                    )
+                    for c in cutlass.range_constexpr(4):
+                        for q in cutlass.range_constexpr(4):
+                            vec[q] = o[4 * c + q]
+                        # element 32 j + 8 c: the MMA's 16-wide K block 2 j + c // 2, the half c % 2 of it
+                        dst = sW[((row, None), 0, 2 * j + c // 2, ts)]
+                        dst8 = cute.logical_divide(dst, cute.make_layout(8))[
+                            (None, c % 2)
+                        ]
+                        cute.autovec_copy(
+                            cute.recast_tensor(vec, cutlass.BFloat16), dst8
+                        )
+                # the generic-proxy stores become visible to the tensor core's reads before the arrival
+                cute.arch.fence_view_async_shared()
+                t_pipeline.producer_commit(t_state)
+            ab_state.advance()
+            t_state.advance()
+            step = step + 1
+        tile_sched.advance_to_next_work()
+        work_tile = tile_sched.get_current_work()
+    t_pipeline.producer_tail(t_state)
+
+
+@cute.jit
+def w4a16_mma_loop(
+    lowering,
+    num_acc_stage: cutlass.Constexpr,
+    num_t_stages: cutlass.Constexpr,
+    k_tile_cnt: Int32,
+    tile_sched,
+    tiled_mma: cute.TiledMma,
+    ab_consumer,
+    t_pipeline,
+    acc_pipeline,
+    tCrA: cute.Tensor,
+    tCrB: cute.Tensor,
+    tCtAcc_base: cute.Tensor,
+):
+    """:func:`flashinfer.gemm.batch_invariant.blocks.mainloop.mma_fold` per tile with the transform barrier waited beside
+    the TMA's: the same instructions in the same order (the lowering's blocks ascending, ``ACCUMULATE`` off on the fold's
+    first step), both stages released by the commit."""
+    acc_state = pipeline.make_pipeline_state(
+        pipeline.PipelineUserType.Producer, num_acc_stage
+    )
+    t_state = pipeline.make_pipeline_state(
+        pipeline.PipelineUserType.Consumer, num_t_stages
+    )
+    work_tile = tile_sched.initial_work_tile_info()
+    while work_tile.is_valid_tile:
+        tCtAcc = tCtAcc_base[(None, None, None, acc_state.index)]
+        ab_consumer.reset()
+        peek_full = ab_consumer.try_wait()
+        acc_pipeline.producer_acquire(acc_state)
+        for k_tile in range(k_tile_cnt):
+            handle = ab_consumer.wait_and_advance(peek_full)
+            t_pipeline.consumer_wait(t_state)
+            for j in lowering.inner_steps():
+                tiled_mma.set(tcgen05.Field.ACCUMULATE, lowering.accumulate(k_tile, j))
+                cute.gemm(
+                    tiled_mma,
+                    tCtAcc,
+                    tCrA[
+                        (None, None, j, t_state.index)
+                    ],  # the decoded weights: the bf16 ring
+                    tCrB[(None, None, j, handle.index)],  # the token box: the raw ring
+                    tCtAcc,
+                )
+            handle.release()
+            t_pipeline.consumer_release(t_state)
+            t_state.advance()
+            peek_full = cutlass.Boolean(1)
+            if handle.count + 1 < k_tile_cnt:
+                peek_full = ab_consumer.try_wait()
+        acc_pipeline.producer_commit(acc_state)
+        acc_state.advance()
+        tile_sched.advance_to_next_work()
+        work_tile = tile_sched.get_current_work()
+    acc_pipeline.producer_tail(acc_state)
+
+
+class SwappedW4A16GroupedGemm(SwappedGroupedGemm):
+    """``out[p, n] = chain(sum_k rows[p, k] deq(w)[n, k, e(p)])``: the bf16 swapped body (the chain is a bf16 class's chain)
+    with the weight stage decoded from MXFP4 in the kernel. Warp roles: the epilogue warpgroup(s), the MMA warp, the TMA warp,
+    then the transform warpgroup."""
+
+    def __init__(self, knobs: Knobs, chain: GroupedEpilogueBlock):
+        super().__init__(knobs, chain)
+        assert self.in_fmt == "bf16" and not self.operands.block_scaled, self.in_fmt
+        assert self.weight_tile == W4A16_WEIGHT_TILE, (
+            "the W4A16 swapped body takes the 128-row weight tile (one row per transform thread)",
+            knobs,
+        )
+        self.transform_warp0 = self.tma_warp + 1
+        self.threads = 32 * (self.transform_warp0 + TRANSFORM_WARPS)
+
+    @cute.jit
+    def __call__(
+        self,
+        rows: cute.Tensor,
+        w4: cute.Tensor,
+        sft: cute.Tensor,
+        out: cute.Tensor,
+        counts: cute.Tensor,
+        max_active_clusters: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        """``rows (R, K, 1)`` bf16 the dense permuted rows, ``w4 (N, K / 2, E)`` uint8 the packed e2m1 weights, ``sft (N, K /
+        128, E)`` uint32 their UE8M0 scales k-tile-major: word ``(n, t, e)`` holds row ``n``'s four scale bytes of elements
+        ``128 t .. 128 t + 127`` (byte ``j`` the block ``4 t + j``), rows contiguous (:func:`..api_w4a16.scales_ktile_major`)."""
+        assert not self.chain.operands
+        ops = self.operands
+        N = sft.shape[0]
+        E = sft.shape[2]
+        K = rows.shape[1]
+        # the bf16 view of the weights sizes the plan (its dtype and K-major mode); never read
+        w_view = cute.make_tensor(
+            cute.recast_ptr(w4.iterator, dtype=cutlass.BFloat16),
+            cute.make_layout((N, K, E), stride=(K, 1, N * K)),
+        )
+        tile_k_guess = 128
+        st = ops.plan(
+            plan_knobs_of(self.knobs), w_view, rows, ops.table_bytes, "swapped"
+        )
+        self.st = st
+        self.block = ops.mainloop("swapped")
+        self.lowering = self.block.lowering()
+        tile_k = st.cta_tile_shape_mnk[2]
+        assert tile_k == tile_k_guess, (
+            tile_k,
+            "the W4A16 stage is two swizzle atoms of K",
+        )
+        assert st.mma_tiler[2] == self.block.k_block, (st.mma_tiler, self.block.k_block)
+        assert (
+            st.cta_tile_shape_mnk[0] == self.weight_tile
+            and st.cta_tile_shape_mnk[1] == self.token_tile
+        ), st.cta_tile_shape_mnk
+        self.xch_layout = None
+        tkb = tile_k // 2
+        raw_one = cute.make_layout((W4A16_WEIGHT_TILE, tkb), stride=(tkb, 1))
+        atom_raw, tensor_raw = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(),
+            w4,
+            raw_one,
+            (W4A16_WEIGHT_TILE, tkb),
+        )
+        b_one = cute.select(
+            st.b_smem_layout_staged,
+            mode=list(range(cute.rank(st.b_smem_layout_staged) - 1)),
+        )
+        b_op = utils.sm100.cluster_shape_to_tma_atom_B(
+            st.cluster_shape_mn, st.tiled_mma.thr_id
+        )
+        atom_tok, tensor_tok = cute.nvgpu.make_tiled_tma_atom_B(
+            b_op,
+            rows,
+            b_one,
+            st.mma_tiler,
+            st.tiled_mma,
+            st.cluster_layout_vmnk.shape,
+        )
+        atom_sf, tensor_sf = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(),
+            sft,
+            cute.make_layout((W4A16_WEIGHT_TILE, 1), stride=(1, W4A16_WEIGHT_TILE)),
+            (W4A16_WEIGHT_TILE, 1),
+        )
+        self.num_tma_load_bytes = (
+            W4A16_WEIGHT_TILE * tkb
+            + 4 * W4A16_WEIGHT_TILE
+            + cute.size_in_bytes(st.b_dtype, b_one)
+        )
+        # the two rings: the decoded bf16 operand (W4A16_T_STAGES) and the raw stages in the rest of shared memory
+        self.num_t_stage = W4A16_T_STAGES
+        a_staged = sm100_utils.make_smem_layout_a(
+            st.tiled_mma, st.mma_tiler, st.a_dtype, self.num_t_stage
+        )
+        a_bytes = self.num_t_stage * W4A16_WEIGHT_TILE * tile_k * 2
+        self.num_raw_stage = min(
+            W4A16_RAW_STAGES_MAX,
+            (SMEM_CAPACITY - ops.table_bytes - a_bytes - 4096)
+            // self.num_tma_load_bytes,
+        )
+        b_staged = sm100_utils.make_smem_layout_b(
+            st.tiled_mma, st.mma_tiler, st.b_dtype, self.num_raw_stage
+        )
+        raw_staged = cute.make_layout(
+            (W4A16_WEIGHT_TILE, tkb, self.num_raw_stage),
+            stride=(tkb, 1, W4A16_WEIGHT_TILE * tkb),
+        )
+        self.kernel_w4(
+            st.tiled_mma,
+            atom_raw,
+            tensor_raw,
+            atom_tok,
+            tensor_tok,
+            atom_sf,
+            tensor_sf,
+            out,
+            counts,
+            st.cluster_layout_vmnk,
+            a_staged,
+            b_staged,
+            raw_staged,
+            st.epi_tile,
+        ).launch(
+            grid=(1, 1, max_active_clusters),
+            block=[self.threads, 1, 1],
+            cluster=(1, 1, 1),
+            stream=stream,
+            use_pdl=True,
+        )
+
+    @cute.kernel
+    def kernel_w4(
+        self,
+        tiled_mma: cute.TiledMma,
+        tma_atom_raw: cute.CopyAtom,
+        mRaw: cute.Tensor,
+        tma_atom_tok: cute.CopyAtom,
+        mTok_nkl: cute.Tensor,
+        tma_atom_sf: cute.CopyAtom,
+        mSFT: cute.Tensor,
+        mOut: cute.Tensor,
+        counts: cute.Tensor,
+        cluster_layout_vmnk: cute.Layout,
+        a_smem_layout_staged: cute.ComposedLayout,
+        b_smem_layout_staged: cute.ComposedLayout,
+        raw_smem_layout_staged: cute.Layout,
+        epi_tile: cute.Tile,
+    ):
+        st = self.st
+        tn, wt = self.token_tile, self.weight_tile
+        mma_warp, tma_warp = self.mma_warp, self.tma_warp
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if warp_idx == tma_warp:
+            cpasync.prefetch_descriptor(tma_atom_raw)
+            cpasync.prefetch_descriptor(tma_atom_tok)
+            cpasync.prefetch_descriptor(tma_atom_sf)
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(
+            cute.arch.block_idx_in_cluster()
+        )
+        block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(
+            cta_rank_in_cluster
+        )
+        tidx, _, _ = cute.arch.thread_idx()
+        E = counts.shape[0]
+        N = mSFT.shape[0]
+        Tk = mOut.shape[0]
+
+        smem = cutlass.memory.SmemAllocator()
+
+        @cute.struct
+        class SharedStorage:
+            ab_full_mbar_ptr: cute.struct.MemRange[
+                cutlass.Int64, self.num_raw_stage * 2
+            ]
+            t_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_t_stage * 2]
+            acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_acc_stage * 2]
+            tmem_dealloc_mbar: cutlass.Int64
+            tmem_holding_buf: cutlass.Int32
+            group_off: cute.struct.MemRange[cutlass.Int32, MAX_E + 1]
+            group_pre: cute.struct.MemRange[cutlass.Int32, MAX_E + 1]
+
+        storage = smem.allocate(SharedStorage)
+        ab_pipeline = pipeline.PipelineTmaUmma.create(
+            barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
+            num_stages=self.num_raw_stage,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Warp),
+            tx_count=self.num_tma_load_bytes,
+            cta_layout_vmnk=cluster_layout_vmnk,
+            enable_multicast_signaling=True,
+            defer_sync=True,
+        )
+        ab_producer, ab_consumer = ab_pipeline.make_participants()
+        t_pipeline = pipeline.PipelineAsyncUmma.create(
+            barrier_storage=storage.t_full_mbar_ptr.data_ptr(),
+            num_stages=self.num_t_stage,
+            producer_group=pipeline.CooperativeGroup(
+                pipeline.Agent.Thread, W4A16_WEIGHT_TILE
+            ),  # one warpgroup decodes a stage
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+            cta_layout_vmnk=cluster_layout_vmnk,
+            defer_sync=True,
+        )
+        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+            barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
+            num_stages=st.num_acc_stage,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+            consumer_group=pipeline.CooperativeGroup(
+                pipeline.Agent.Thread, len(self.epilogue_warps)
+            ),
+            cta_layout_vmnk=cluster_layout_vmnk,
+            defer_sync=True,
+        )
+        tmem_alloc_barrier = pipeline.NamedBarrier(
+            barrier_id=BAR_TMEM_ALLOC, num_threads=32 * (len(self.epilogue_warps) + 1)
+        )
+        epi_join = pipeline.NamedBarrier(
+            barrier_id=BAR_EPI_JOIN, num_threads=32 * len(self.epilogue_warps)
+        )
+        tmem = cutlass.memory.TmemAllocator(
+            storage.tmem_holding_buf.ptr,
+            barrier_for_retrieve=tmem_alloc_barrier,
+            allocator_warp_id=self.epilogue_warps[0],
+            is_two_cta=False,
+            two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
+        )
+        s_off = storage.group_off.get_tensor(cute.make_layout((MAX_E + 1,)))
+        s_pre = storage.group_pre.get_tensor(cute.make_layout((MAX_E + 1,)))
+        cute.arch.griddepcontrol_wait()
+        pdl.trigger_early()
+        if warp_idx == self.epilogue_warps[0]:
+            build_group_tables(counts, E, tn, s_off, s_pre)
+        pipeline_init_arrive(cluster_shape_mn=(1, 1), is_relaxed=True)
+
+        sW = smem.allocate_tensor(
+            element_type=st.a_dtype,
+            layout=a_smem_layout_staged.outer,
+            byte_alignment=128,
+            swizzle=a_smem_layout_staged.inner,
+        )
+        sTok = smem.allocate_tensor(
+            element_type=st.b_dtype,
+            layout=b_smem_layout_staged.outer,
+            byte_alignment=128,
+            swizzle=b_smem_layout_staged.inner,
+        )
+        sRaw = smem.allocate_tensor(
+            element_type=cutlass.Uint8,
+            layout=raw_smem_layout_staged,
+            byte_alignment=128,
+        )
+        sSF = smem.allocate_tensor(
+            element_type=cutlass.Uint32,
+            layout=cute.make_layout(
+                (W4A16_WEIGHT_TILE, 1, self.num_raw_stage),
+                stride=(1, W4A16_WEIGHT_TILE, W4A16_WEIGHT_TILE),
+            ),
+            byte_alignment=128,
+        )
+        gSF = cute.local_tile(
+            mSFT, (wt, 1), (None, None, None)
+        )  # (wt, 1, RestN, K / 128, E)
+        tSsS, tSgS = cpasync.tma_partition(
+            tma_atom_sf,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(sSF, 0, 2),
+            cute.group_modes(gSF, 0, 2),
+        )
+        tile_k = st.cta_tile_shape_mnk[2]
+        gRaw = cute.local_tile(
+            mRaw, (wt, tile_k // 2), (None, None, None)
+        )  # (wt, tile_k / 2, RestN, RestK, E)
+        k_tile_cnt = cute.size(gRaw, mode=[3])
+        tRsR, tRgR = cpasync.tma_partition(
+            tma_atom_raw,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(sRaw, 0, 2),
+            cute.group_modes(gRaw, 0, 2),
+        )
+        thr_mma = tiled_mma.get_slice(0)
+        b_cta_layout = cute.make_layout(
+            cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape
+        )
+        tCrW = tiled_mma.make_fragment_A(sW)
+        tCrTok = tiled_mma.make_fragment_B(sTok)
+        acc_shape = tiled_mma.partition_shape_C(st.mma_tiler[:2])
+        tCtAcc_fake = tiled_mma.make_fragment_C(
+            cute.append(acc_shape, st.num_acc_stage)
+        )
+        pipeline_init_wait(cluster_shape_mn=(1, 1))
+        cute.arch.barrier()  # the group tables are complete
+
+        raster_m = self.knobs.raster_along == "m"
+        if warp_idx == tma_warp:
+            tile_sched = GroupScheduler.create(
+                s_off, s_pre, counts, E, N, tn, wt, 1, raster_m, 0, 0
+            )
+            w4a16_producer_loop(
+                st,
+                k_tile_cnt,
+                tile_sched,
+                ab_producer,
+                tma_atom_raw,
+                tma_atom_tok,
+                tRgR,
+                tRsR,
+                mTok_nkl,
+                sTok,
+                thr_mma,
+                block_in_cluster_coord_vmnk[1],
+                b_cta_layout,
+                tma_atom_sf,
+                tSgS,
+                tSsS,
+                self.num_raw_stage,
+            )
+        if warp_idx >= self.transform_warp0:
+            tile_sched = GroupScheduler.create(
+                s_off, s_pre, counts, E, N, tn, wt, 1, raster_m, 0, 0
+            )
+            w4a16_transform_loop(
+                k_tile_cnt,
+                tile_sched,
+                ab_pipeline,
+                t_pipeline,
+                self.num_raw_stage,
+                self.num_t_stage,
+                sRaw,
+                sW,
+                sSF[(None, 0, None)],
+                tidx - 32 * self.transform_warp0,
+                tile_k,
+            )
+        if warp_idx == mma_warp:
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
+            tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
+            tile_sched = GroupScheduler.create(
+                s_off, s_pre, counts, E, N, tn, wt, 1, raster_m, 0, 0
+            )
+            w4a16_mma_loop(
+                self.lowering,
+                st.num_acc_stage,
+                self.num_t_stage,
+                k_tile_cnt,
+                tile_sched,
+                tiled_mma,
+                ab_consumer,
+                t_pipeline,
+                acc_pipeline,
+                tCrW,
+                tCrTok,
+                tCtAcc_base,
+            )
+        if warp_idx < len(self.epilogue_warps):
+            tmem.allocate(st.num_tmem_alloc_cols)
+            tmem.wait_for_alloc()
+            tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
+            tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
+            tile_sched = GroupScheduler.create(
+                s_off, s_pre, counts, E, N, tn, wt, 1, raster_m, 0, 0
+            )
+            cute.arch.griddepcontrol_wait()
+            swapped_epilogue_loop(
+                st,
+                self.chain,
+                tidx % 128,
+                tile_sched,
+                tCtAcc_base,
+                thr_mma,
+                mOut,
+                Tk,
+                N,
+                (wt, tn // self.epi_wgs)
+                if cutlass.const_expr(self.epi_wgs > 1)
+                else epi_tile,
+                acc_pipeline,
+                subtile=tidx // 128 if cutlass.const_expr(self.epi_wgs > 1) else None,
+            )
+            tmem.relinquish_alloc_permit()
+            epi_join.arrive_and_wait()
+            tmem.free(tmem_ptr)
+
+
+# ----------------------------------------------------------------------------- compile
+
+
+def w4a16_kernel_name(cfg: Knobs, chain: GroupedEpilogueBlock) -> str:
+    from .compile import _swap_epi_wgs
+    import dataclasses
+
+    knobs = dataclasses.replace(cfg, grid_clusters=0, k_block=0)
+    e = _swap_epi_wgs(chain, knobs.tile_n)
+    return jit.sanitize_symbol_name(
+        f"swapped_w4a16_{chain.describe()}_{knobs.describe()}"
+        + (f"_e{e}" if e > 1 else "")
+    )
+
+
+def compile_swapped_w4a16_fn(
+    cfg: Knobs, chain: GroupedEpilogueBlock
+) -> Callable[[], Any]:
+    """``kernel(rows3, w4, sft, out2, counts, grid)``."""
+
+    def compile_fn():
+        from .compile import GRID_PLACEHOLDER, _fakes
+
+        f = _fakes(chain)
+        sym_n = cute.sym_int(32, divisibility=8)
+        sym_e = cute.sym_int(32)
+        sym_kt = cute.sym_int(32)
+        sym_kb = cute.sym_int(32, divisibility=W4A16_K_ALIGN // 2)
+        w4 = cute.runtime.make_fake_tensor(
+            cutlass.Uint8,
+            (sym_n, sym_kb, sym_e),
+            (cute.sym_int64(divisibility=16), 1, cute.sym_int64(divisibility=16)),
+            assumed_align=16,
+        )
+        sft = cute.runtime.make_fake_tensor(
+            cutlass.Uint32,
+            (sym_n, sym_kt, sym_e),
+            (1, cute.sym_int64(divisibility=4), cute.sym_int64(divisibility=4)),
+            assumed_align=16,
+        )
+        stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+        body = SwappedW4A16GroupedGemm(cfg, chain)
+        return cute.compile(
+            body,
+            f["rows"],
+            w4,
+            sft,
+            f["out"],
+            f["counts"],
+            GRID_PLACEHOLDER,
+            stream_fake,
+            options="--enable-tvm-ffi",
+        )
+
+    return compile_fn
+
+
+@functools.cache
+def get_compiled_swapped_w4a16(cfg: Knobs, chain) -> Any:
+    """``kernel(rows3, w4, sft, out2, counts, grid)``: the W4A16 swapped body for a swapped record with the 128-row weight tile
+    (module ``batch_invariant_moe``)."""
+    from .compile import MODULE, as_chain
+
+    chain = as_chain(chain, "bf16")
+    assert is_swapped_record(cfg, "bf16") and cfg.tile_m == W4A16_WEIGHT_TILE, cfg
+    return jit.build_and_load(
+        MODULE, w4a16_kernel_name(cfg, chain), compile_swapped_w4a16_fn(cfg, chain)
+    )

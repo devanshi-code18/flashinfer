@@ -4351,6 +4351,107 @@ class BatchInvariantFp4Config:
         )
 
 
+@dataclass(frozen=True)
+class BatchInvariantW4A16Config:
+    """The batch-invariant W4A16 MoE backend: MXFP4 expert weights (e2m1 codes, one UE8M0 scale per 32 elements of a row) x
+    bf16 activations (``QuantConfig(weight=QuantFormat.MXFP4)``), on SM100 / SM103 / SM107.
+
+    The class is the bf16 class on the exactly decoded weights (``e2m1 * 2^(s - 127)`` is a bf16 value): every guarantee,
+    routing input mode, typed activation, the expert-parallel shard and the error contract are
+    :class:`BatchInvariantBf16Config`'s, and the output equals that backend's on the decoded weights bit for bit. The
+    weights stay at 4.25 bits per element; the decode runs where the GEMM reads them (in the swapped decode body's operand
+    stage, or a decode pass before the grouped body at prefill token counts: placements).
+
+    Weights: ``prepare_weights`` quantizes bf16 experts (``w1 [E, 2I, H]`` rows ``[up, gate]`` or ``[E, I, H]`` ungated,
+    ``w2 [E, H, I]``) with the batch-invariant ``mxfp4.quant`` class; ``prepare_quantized_weights`` takes an MXFP4
+    checkpoint's bytes as given (``w1 [E, N1, H / 2]`` / ``w2 [E, H, I / 2]`` uint8 packed codes, low nibble first;
+    ``w1_block_scale [E, N1, H / 32]`` / ``w2_block_scale [E, H, I / 32]`` uint8 UE8M0, row-major). ``H`` and ``I``
+    multiples of 128.
+    """
+
+    @classmethod
+    def supported(cls, arch: int) -> bool:
+        return arch in (100, 103, 107)
+
+    @staticmethod
+    def prepare_weights(
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        *,
+        num_local_experts: Optional[int] = None,
+        hidden_size: Optional[int] = None,
+        intermediate_size: Optional[int] = None,
+        activation: Optional["ActivationConfig"] = None,
+        device: Optional[torch.device] = None,
+    ) -> Dict[str, Any]:
+        """bf16 experts -> the backend's weight view (quantized by the ``mxfp4.quant`` class)."""
+        from .batch_invariant.api_w4a16 import MoEWeightsW4A16
+        from .batch_invariant.spec import activation_of
+
+        chain = activation_of(activation if activation is not None else SwiGLU())
+        E, N1, H = w1.shape
+        for name, given, actual in (
+            ("num_local_experts", num_local_experts, E),
+            ("hidden_size", hidden_size, H),
+            ("intermediate_size", intermediate_size, N1 // 2 if chain.gated else N1),
+        ):
+            if given is not None and int(given) != actual:
+                raise ValueError(
+                    f"BatchInvariantW4A16Config.prepare_weights: {name} {given} != {actual}"
+                )
+        w1 = w1.to(device=device) if device is not None else w1
+        w2 = w2.to(device=device) if device is not None else w2
+        return MoEWeightsW4A16.prepare(
+            w1, w2, gated=chain.gated, act=chain.act, params=chain.params
+        ).view()
+
+    @staticmethod
+    def prepare_quantized_weights(
+        w1: torch.Tensor,
+        w1_block_scale: torch.Tensor,
+        w2: torch.Tensor,
+        w2_block_scale: torch.Tensor,
+        *,
+        num_local_experts: Optional[int] = None,
+        hidden_size: Optional[int] = None,
+        intermediate_size: Optional[int] = None,
+        activation: Optional["ActivationConfig"] = None,
+        device: Optional[torch.device] = None,
+    ) -> Dict[str, Any]:
+        """An MXFP4 checkpoint's experts -> the backend's weight view, the bytes as given (the gate / up rows of the codes
+        and their scales interleaved together: a row permutation, no arithmetic)."""
+        from .batch_invariant.api_w4a16 import MoEWeightsW4A16
+        from .batch_invariant.spec import activation_of
+
+        chain = activation_of(activation if activation is not None else SwiGLU())
+        E, N1, HB = w1.shape
+        for name, given, actual in (
+            ("num_local_experts", num_local_experts, E),
+            ("hidden_size", hidden_size, 2 * HB),
+            ("intermediate_size", intermediate_size, N1 // 2 if chain.gated else N1),
+        ):
+            if given is not None and int(given) != actual:
+                raise ValueError(
+                    f"BatchInvariantW4A16Config.prepare_quantized_weights: {name} {given} != {actual}"
+                )
+        ts = [w1, w1_block_scale, w2, w2_block_scale]
+        if device is not None:
+            ts = [t.to(device=device) for t in ts]
+        return MoEWeightsW4A16.from_quantized(
+            *ts, gated=chain.gated, act=chain.act, params=chain.params
+        ).view()
+
+    @staticmethod
+    def prepare_activations(
+        hidden_states: torch.Tensor, *, quant: Optional["QuantConfig"] = None
+    ) -> Tuple[torch.Tensor, None]:
+        """bf16 activations as given (no scale)."""
+        return hidden_states.to(torch.bfloat16).contiguous(), None
+
+    def __repr__(self) -> str:
+        return "BatchInvariantW4A16Config()"
+
+
 # Union type for backend config
 BackendConfigType = Union[
     SpecializedW4A16Config,
@@ -4404,6 +4505,7 @@ BackendConfigType = Union[
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
+    BatchInvariantW4A16Config,
 ]
 
 ALL_BACKEND_CONFIGS = (
@@ -4458,6 +4560,7 @@ ALL_BACKEND_CONFIGS = (
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
+    BatchInvariantW4A16Config,
 )
 
 
